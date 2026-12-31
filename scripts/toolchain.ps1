@@ -19,5 +19,11 @@ $tar = "$env:SystemRoot/System32/tar.exe"
 $null = New-Item -ItemType Directory -Force "$destination/blood", "$destination/llvm"
 & $tar -xf $blood -C "$destination/blood"
 $wanted = 'bin/LLVM-C.dll', 'bin/clang.exe', 'bin/clang-cl.exe', 'bin/lld-link.exe', 'bin/llvm-ar.exe', 'bin/llvm-lib.exe', 'bin/llvm-rc.exe', 'bin/llvm-readobj.exe', 'lib/clang'
+# The archive needs a 1 GB window, which the tar of older Windows versions refuses.
+if (Get-Command zstd -ErrorAction Ignore) {
+    zstd -d -q -f --long=30 $llvm -o "$destination/llvm.tar"
+    $llvm = "$destination/llvm.tar"
+}
 & $tar -xf $llvm -C "$destination/llvm" --strip-components 1 @($wanted | ForEach-Object { "*/$_" })
+Remove-Item "$destination/llvm.tar" -ErrorAction Ignore
 Write-Output "Blood and LLVM are in $destination"
