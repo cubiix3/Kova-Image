@@ -7,7 +7,7 @@ with the packages in `scripts/corpus-requirements.txt`.
 
 | Step | Command | Result |
 | --- | --- | --- |
-| Compiler | `./scripts/toolchain.ps1` | Blood 0.0.28 and LLVM 23.1.7 in `build/toolchain`, checked by SHA-256. Per-user installs work too. |
+| Compiler | `./scripts/toolchain.ps1` | Blood 0.0.28 and LLVM 23.1.7 in `build/toolchain`, checked by SHA-256. Per-user installs work too. Older Windows versions also need `zstd` in the path. |
 | Codecs | `./scripts/deps.ps1` | DLLs, import libraries, licences and LGPL sources in `build/deps`. Run once per change of `scripts/deps`. |
 | Program | `./scripts/build.ps1` | `build/release/kova-image.exe`, `kova_thumbnails.dll` and `codecs/` |
 | Debug | `./scripts/build.ps1 -Configuration Debug` | the same in `build/debug` |
