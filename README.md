@@ -13,6 +13,7 @@
   <a href="https://github.com/cubiix3/Kova-Image/releases/latest"><img src="https://img.shields.io/github/v/release/cubiix3/Kova-Image?label=download&color=86d5f4&labelColor=101214" alt="Latest release"></a>
   <a href="https://github.com/cubiix3/Kova-Image/actions/workflows/ci.yml"><img src="https://github.com/cubiix3/Kova-Image/actions/workflows/ci.yml/badge.svg" alt="Windows CI"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-253e4b?labelColor=101214" alt="Windows 10 and 11, x64">
+  <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/written%20in-Blood-86d5f4?labelColor=101214" alt="Written in Blood"></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-253e4b?labelColor=101214" alt="MIT OR Apache-2.0"></a>
 </p>
 
