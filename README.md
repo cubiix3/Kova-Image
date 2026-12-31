@@ -27,8 +27,7 @@ and established codec libraries, and is a sibling of
 [Kova Screen](https://github.com/cubiix3/Kova-Screen). The interface is German.
 
 > [!NOTE]
-> This page describes version 1.0, a complete rewrite. It is **not released yet**: the latest download is
-> still 0.3.0, the old program. To use 1.0 today, [build it](#building).
+> Version 1.0 is a complete rewrite. Builds are unsigned, so Windows SmartScreen warns on first run.
 > The [validation record](docs/VALIDATION.md) says what was tested and what was not.
 
 ## What it does
@@ -57,12 +56,9 @@ All screenshots come from the running program with synthetic pictures.
 
 ## Download
 
-Until 1.0 is released, the link below leads to version 0.3.0.
-
 1. Download `Kova-Image-<version>-x64-setup.exe` from the
    [latest release](https://github.com/cubiix3/Kova-Image/releases/latest).
-2. Run it. It installs for your user and needs no administrator rights. Builds are unsigned, so
-   Windows SmartScreen warns on first run.
+2. Run it. It installs for your user and needs no administrator rights.
 3. Choose Kova Image as the default program in the Windows settings if you like.
 
 The portable ZIP needs no installation: unpack it and start `kova-image.exe`. Keep the `codecs` folder
