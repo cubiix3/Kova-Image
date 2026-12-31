@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   windows:
-    runs-on: windows-2022
+    runs-on: windows-2025
     timeout-minutes: 180
     defaults:
       run:
@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       - name: Codec cache
         id: codecs
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: build/deps
           key: codecs-${{ hashFiles('scripts/deps.ps1', 'scripts/deps/**') }}
@@ -32,6 +32,12 @@ jobs:
       - name: Codec libraries
         if: steps.codecs.outputs.cache-hit != 'true'
         run: ./scripts/deps.ps1 -Work C:/kv
+      - name: Save codecs
+        if: steps.codecs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/deps
+          key: codecs-${{ hashFiles('scripts/deps.ps1', 'scripts/deps/**') }}
       - name: Check and test
         run: ./scripts/test.ps1
       - name: Portable package
