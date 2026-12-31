@@ -3,7 +3,7 @@
 Windows 10 or 11 x64, PowerShell 7, Git, Visual Studio 2022 or its Build Tools with **Desktop
 development with C++** and a Windows SDK. The codec step also needs CMake, Ninja and a Rust
 toolchain; Rust compiles the SVG library resvg and nothing else. Tests need Python 3.12 or newer
-with the packages in `scripts/corpus-requirements.txt`.
+with the packages in `scripts/corpus-requirements.txt` and the full build of FFmpeg 9.1 in the path.
 
 | Step | Command | Result |
 | --- | --- | --- |
