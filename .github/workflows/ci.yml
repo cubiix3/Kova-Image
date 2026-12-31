@@ -42,6 +42,13 @@ jobs:
         run: ./scripts/test.ps1
       - name: Portable package
         run: ./scripts/package.ps1
+      - name: FFmpeg for the test pictures
+        run: |
+          $ErrorActionPreference = 'Stop'
+          curl.exe -sSfL --retry 3 -o "$env:RUNNER_TEMP/ffmpeg.7z" https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build.7z
+          if ((Get-FileHash "$env:RUNNER_TEMP/ffmpeg.7z").Hash -ne '1a86f2c8b51b4990ae9a0b0f8bd4f345f5c79389d293ac3fda128a58ec507b16') { throw 'Checksum mismatch' }
+          7z x -y "-o$env:RUNNER_TEMP" "$env:RUNNER_TEMP/ffmpeg.7z" | Out-Null
+          "$env:RUNNER_TEMP/ffmpeg-9.1-full_build/bin" >> $env:GITHUB_PATH
       - name: Decoder corpus
         run: |
           python -m pip install --disable-pip-version-check -r scripts/corpus-requirements.txt
