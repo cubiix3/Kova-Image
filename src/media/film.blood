@@ -1,0 +1,174 @@
+namespace kova.media
+
+/// Producer for animated pictures, the counterpart of `Source`.
+struct Film {
+    link: Link
+    port: kova.ipc.Port
+    data: Vec<u8>
+    anim: kova.codec.Anim
+    kind: str
+    screen: Screen = Screen {}
+    /// Start time of every frame seen so far, and of the end once `total` is known.
+    times: Vec<f64> = [0.0]
+    total: u32 = 0
+    /// Index of the frame the decoder delivers next.
+    at: u32 = 0
+    /// Room for all frames, or 0.
+    cache: u64 = 0
+    cached: u32 = 0
+    gen: u32 = 0
+    /// Next frame to show, pass and time line offset.
+    next: u32 = 0
+    pass: u32 = 0
+    offset: f64 = 0.0
+    finished: bool = false
+}
+const CACHE_MAX: u64 = 268_435_456
+
+/// Kind of an animated picture, or "" for a video or sound file.
+fn film_kind(d: [u8]) -> str {
+    if kova.codec.tag(d, 0, "GIF8") { "GIF" }
+    else if kova.codec.tag(d, 1, "PNG\r\n") { "APNG" }
+    else if kova.codec.tag(d, 0, "RIFF????WEBP") { "WebP" }
+    else if kova.codec.tag(d, 4, "ftypavi") { "AVIF" }
+    else if kova.codec.be16(d, 0) == 0xFF0A || kova.codec.tag(d, 4, "JXL ") { "JXL" }
+    else { "" }
+}
+fn open_film(link: Link, port: kova.ipc.Port, move data: Vec<u8>, kind: str) -> Film needs { kova.codec.Player } fails { kova.codec.DecodeError } {
+    let anim = kova.codec.Anim.open(data, kova.codec.detect(data, ""))?
+    let f = Film { link, port, data: move data, anim: move anim, kind: kind.clone() }
+    let r = try f.screen.allocate(f.anim.w, f.anim.h, 0, 0, false)
+    if r is .Err(e) {
+        let why = e.what.clone()
+        f.close()
+        fail kova.codec.DecodeError { kind: .Limit, what: why }
+    }
+    let all = f.screen.slot_bytes().saturating_mul(f.anim.frames.to_u64())
+    if all > 0 && all <= CACHE_MAX { f.cache = kova.sys.Win.valloc(0, all, 0x3000, 4) }
+    f
+}
+fn Film.close(mut f: Film) needs { kova.codec.Player } {
+    f.anim.close()
+    if f.cache != 0 { let _ = kova.sys.Win.vfree(f.cache, 0, 0x8000) }
+    if f.screen.bits != 0 { let _ = kova.sys.Win.unmap_view(f.screen.bits) }
+    if f.screen.section != 0 { let _ = kova.sys.Win.close(f.screen.section) }
+}
+
+fn Film.run(mut f: Film) needs { kova.codec.Player, Os } {
+    loop {
+        let c = f.link.get()
+        if c.quit != 0 { return }
+        if c.gen != f.gen {
+            f.gen = c.gen
+            f.offset = 0.0
+            f.pass = 0
+            f.finished = false
+            f.find(c.target)
+            f.link.edit { mut n =>
+                if n.gen == f.gen {
+                    n.ready = 1
+                    n.start = f.times[f.next.to_u64()]
+                }
+            }
+            let _ = kova.sys.Win.set_event(f.link.ev_main)
+        }
+        if !(!f.finished && c.queued < f.screen.count - 2 && f.step(c)) {
+            let _ = kova.sys.Win.wait(f.link.ev_dec, if !f.finished && c.running != 0 { 50 } else { 0xFFFF_FFFF })
+        }
+    }
+}
+/// Points `next` at the frame that covers `t`.
+fn Film.find(mut f: Film, t: f64) needs { kova.codec.Player } {
+    let i: u32 = 0
+    loop {
+        while i.to_u64() + 1 >= f.times.len() {
+            if f.total > 0 || !f.frame_into(i, f.scratch()) { break }
+        }
+        if i.to_u64() + 1 >= f.times.len() { break }
+        if f.times[i.to_u64() + 1] > t + 0.0005 { break }
+        i += 1
+    }
+    f.next = if f.total > 0 && i >= f.total { f.total - 1 } else { i }
+}
+/// Slot memory that nobody reads right now. While seeking the queue is empty, so one of them is free
+/// unless the UI holds every slot, and then the picture it shows is about to be replaced.
+fn Film.scratch(f: Film) -> u64 needs { std.Unsafe } {
+    let i = free_slot(f.port, 0, f.screen.count)
+    f.screen.bits + (if i < f.screen.count { i } else { 0 }).to_u64() * f.screen.slot_bytes()
+}
+/// Brings frame `i` to `out`. False behind the last one.
+fn Film.frame_into(mut f: Film, i: u32, out: u64) -> bool needs { kova.codec.Player } {
+    let n = f.screen.slot_bytes()
+    if f.total > 0 && i >= f.total { return false }
+    if i < f.cached {
+        let _ = kova.sys.Win.memcpy(out, f.cache + i.to_u64() * n, n)
+        return true
+    }
+    if f.at > i {
+        f.anim.rewind()
+        f.at = 0
+    }
+    while f.at <= i {
+        match f.anim.next(out) {
+            .Some(us) => {
+                if f.cache != 0 && f.at == f.cached && f.at < f.anim.frames {
+                    let _ = kova.sys.Win.memcpy(f.cache + f.at.to_u64() * n, out, n)
+                    f.cached += 1
+                }
+                f.at += 1
+                if f.at.to_u64() == f.times.len() { f.times.push(f.times[f.at.to_u64() - 1] + delay(us, f.kind)) }
+            }
+            .None => {
+                f.total = if f.at > 0 { f.at } else { 1 }
+                return false
+            }
+        }
+    }
+    true
+}
+/// GIF writers store 0 or 1 hundredths for "as fast as possible"; browsers show those for 100 ms.
+fn delay(us: u64, kind: str) -> f64 {
+    let v = if us > 60_000_000 { 60_000_000u64 } else if us < 10_000 { 10_000u64 } else { us }
+    (if kind == "GIF" && v == 10_000 { 100_000u64 } else { v }).to_f64() / 1_000_000.0
+}
+
+fn Film.step(mut f: Film, c: Ctl) -> bool needs { kova.codec.Player, Os } {
+    let slot = free_slot(f.port, c.held, f.screen.count)
+    if slot >= f.screen.count { return false }
+    if f.frame_into(f.next, f.screen.bits + slot.to_u64() * f.screen.slot_bytes()) {
+        let pos = f.times[f.next.to_u64()]
+        let shot = Shot { slot, index: f.next, v: f.offset + pos, pos }
+        f.link.edit { mut n =>
+            if n.gen == f.gen {
+                f.link.put_shot(n.first + n.queued, shot)
+                n.queued += 1
+                n.held = n.held | (1u32 << slot)
+            }
+        }
+        f.next += 1
+        let _ = kova.sys.Win.set_event(f.link.ev_main)
+        return true
+    }
+    let lap = f.times[f.times.len() - 1]
+    let end = f.offset + lap
+    f.pass += 1
+    // The file's own count, unless the user asked for an endless loop.
+    let more = lap > 0.0 && f.total > 1 && (c.looping != 0 || f.anim.loops == 0 || f.pass < f.anim.loops)
+    f.link.edit { mut n =>
+        if n.gen == f.gen {
+            n.length = lap
+            if !more {
+                n.eof = 1
+                n.end = end
+            } else if n.lap == 0.0 {
+                n.wrap = end
+                n.lap = lap
+            }
+        }
+    }
+    let _ = kova.sys.Win.set_event(f.link.ev_main)
+    f.offset = end
+    f.next = 0
+    f.finished = !more
+    true
+}

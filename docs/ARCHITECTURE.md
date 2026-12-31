@@ -1,135 +1,62 @@
 # Architecture
 
-One Rust package, with separate modules for application coordination, UI,
-viewer transforms, decoder adapters, animation timing, weighted cache, folder
-navigation, centralized input, Windows integration, settings, errors and limits.
-The decoder never imports Slint. The UI never parses image files.
+One Blood package builds one program and one DLL. The same EXE runs as interface, decoder worker or
+player, depending on its first argument.
 
 ```mermaid
 flowchart LR
-    Input[Keyboard / pointer / CLI / drop] --> App[App coordinator]
-    App --> UI[Slint UI and rendering]
-    App --> Latest[Single-slot latest request]
-    Latest --> Worker[One decode worker]
-    Worker --> Decoder[Bounded decoders]
-    Worker --> Cache[Weighted LRU]
-    Worker --> Folder[Folder scan]
-    Worker --> Results[Bounded result mailbox]
-    Results --> Guard[Generation check]
-    Guard --> App
-    Worker --> Admission[Local video admission]
-    Admission --> Results
-    App --> Video[Lazy FFmpeg / WASAPI worker; MF for audio files]
-    Video --> Frame[One latest-frame slot]
-    Frame --> Guard
-    App --> Shell[One Windows STA worker]
-    Shell --> Win32[Dialog / clipboard / recycle / Explorer]
+    Input[Keyboard, mouse, command line, drop] --> UI[Interface process]
+    UI -- request --> W1[Decoder workers, low integrity]
+    UI -- request --> P[Player process]
+    W1 -- shared section, BGRA with halved levels --> UI
+    P -- ring of frames --> UI
+    P --> Audio[WASAPI]
+    UI --> GPU[Direct3D 11, Direct2D]
+    Explorer[Explorer preview host] --> DLL[kova_thumbnails.dll]
 ```
 
-Decoders live in `src/decoder.rs` (dispatch, orientation, colour, fitting) and
-`src/codecs` (JPEG XL, SVG, camera RAW, AVIF, HEIC). `src/format.rs` identifies a
-file from its first 2,048 bytes; the extension decides only for formats without a
-signature. Formats the `image` crate reads go through `image_pending`; the others
-return the same `Pending` value from `codecs::decode`, and `finish` then applies
-orientation, fitting, sRGB conversion and the alpha check, so every format takes
-the same last steps. AVIF and HEIC share `isobmff.rs` and `heif.rs` (container,
-grids, alpha, rotation) and `yuv.rs` (YUV to RGB); AV1 is decoded by rav1d on a
-short-lived thread of its own and HEVC by `codecs/hevc`, whose stages are bit
-reading, parameter sets, slice headers, CABAC, coding tree, intra prediction,
-inverse transforms and the deblocking and SAO filters. Decoders take a
-`decoder::Source` (read and seek) so they work on a file and on a Shell stream.
+| Folder | Content |
+| --- | --- |
+| `src/app` | entry, command line, `--probe` |
+| `src/ui` | window, painting, menus, settings, accessibility, all state of the interface |
+| `src/ipc` | mailbox between interface and workers, start and supervision of processes |
+| `src/worker` | requests, folder scan, thumbnails |
+| `src/codec` | detection by content, one file per decoder family, fallback order, animations |
+| `src/image` | colour, scaling and level kernels |
+| `src/media` | FFmpeg demuxing and decoding, clock, audio, animation playback |
+| `src/shell` | registration, file operations, preview provider |
+| `src/sys` | Win32 and COM bindings |
 
-The foreground request increments a shared generation and replaces pending
-work. Cancellable reads and per-frame checks stop old work where possible.
-Only the matching generation can update the view. Preload ordering is next,
-then previous, with no additional speculative radius. The worker waits 150 ms
-for a newer request before it starts a preload, because a codec cannot be
-interrupted once its bytes are read and a preload begun between two key presses
-would delay the picture that matters. Content decides whether a file is a video
-only after the image decoders decline it, which saves an open per picture. A codec already executing
-inside one call can delay the next request; there is no thread kill or unsafe
-cancellation. One worker bounds decode concurrency and peak overlap.
-If display-size refinement replaces an initial request before its folder scan
-finishes, the new request inherits that scan so navigation still becomes ready.
+## From file to screen
 
-The old picture remains visible while a new request is pending. A failed request
-shows an error and retains folder navigation. Destructive/copy operations require
-the displayed image to match the requested path, so a stale picture cannot cause
-an action on a different file.
+1. The interface writes a request into the mailbox of a free worker. Only the newest request may
+   change the view. A worker with an outdated request is asked to stop and restarted after 120 ms.
+2. The worker maps the file, detects the format from the first 64 KB and runs the decoders of
+   `select.blood` in order. A fallback leaves a note that the inspector shows.
+3. `kova.image.finish` applies orientation, the embedded profile, tone mapping for values above white,
+   and builds halved levels. The result is straight sRGB BGRA in a shared section.
+4. The interface checks the real size of the section, uploads the level that fits the zoom and paints.
+   The previous picture stays until then.
 
-Frames are decoded/composited by image-rs, not the UI. GIF loop extensions are
-parsed structurally to distinguish no extension, infinite repetition and finite
-additional repetitions. APNG/WebP supply total loop counts. The UI uses a
-single-shot timer per frame; no animation polling runs while idle or paused.
-Animation storage is bounded to 128 MiB of fitted frames; source dimensions and
-decoder scratch allocations retain their separate limits. GIF/APNG/WebP show
-the first fitted frame while the rest decodes, then receive the complete
-animation for the current generation. A one-frame file is not announced twice.
+Neighbours in both directions are decoded ahead. The cache counts bytes and drops the least recently used.
 
-Shrinking is done by `resample`: whole-number block averaging first, then a
-two-tap bilinear pass, so a large reduction stays cheap and no full-size
-intermediate exists. A JPEG is shrunk from its RGB buffer, then oriented and
-widened to RGBA at display size.
+JPEGs beyond the memory budget are decoded at a reduced size with a note. Other formats beyond it
+give an error that names the size.
 
-The renderer uploads one current RGBA frame to Slint. Cache entries and the app
-share an Arc of decoded frames. Renderer copies and textures are accounted for
-as separate costs, not hidden inside the cache budget. Transform properties
-handle zoom, rotation and flips without rewriting source pixels.
+## Drawing
 
-Folder enumeration reads names and file types only. It never decodes every file,
-extracts EXIF from the directory or generates thumbnails. Ordering by date or
-size uses the metadata that directory enumeration already returns. The default
-name order is the Shell's own logical comparison (`StrCmpLogicalW`), so the
-sequence matches Explorer; it falls back to the portable comparison if the
-standard sort ever rejects the Shell's order. Natural numeric runs
-are compared by significant digit count and lexical value, avoiding integer
-parsing/overflow. Navigation clamps at folder ends.
+Direct2D on a Direct3D 11 device with a DXGI flip swap chain, text through DirectWrite. The window
+starts on WARP, which is ready about 150 ms earlier than a graphics driver. The hardware device is
+created on a helper thread and swapped in. A lost device falls back to WARP. There is no render loop:
+a frame is drawn when something changed, so an idle window uses no processor or graphics time.
 
-Windows APIs are wrapped locally; Shell objects live on an STA worker. Each
-launch owns its window and workers. There is no daemon, mutex protocol, IPC,
-network client or single-instance dependency. Shutdown cancels pending work and
-does not block the UI waiting for a non-cooperative decoder to finish.
+## Playback
+
+The player process demuxes and decodes through FFmpeg, in hardware (D3D11VA) or software, tone maps
+HDR10 and HLG and hands frames over in a small ring. The audio clock leads; without sound the system
+clock does. Animations use the same path with the image decoders.
 
 ## Explorer previews
 
-The workspace member `crates/thumbnail` builds `kova_thumbnails.dll`, a COM
-in-process server for `IThumbnailProvider` and `IInitializeWithStream`. It links
-the `kova_image` library, so it uses `decoder::load_stream` and the same format
-code as the viewer; nothing is duplicated. It is registered per user by
-`windows_integration::thumbnails` (HKCU only) and is not loaded unless
-registered. See [FILE_ASSOCIATIONS.md](FILE_ASSOCIATIONS.md#explorer-previews)
-and [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md#explorer-thumbnail-provider).
-
-## Local video and audio
-
-`media` owns mixed-format classification and bounded local container admission.
-`video` owns a coalesced desired-state mailbox and a dedicated MTA worker.
-`video/native` selects bundled FFmpeg for video and Media Foundation for audio.
-`video/ffmpeg.c` keeps FFmpeg's structures behind an opaque handle;
-`video/ffmpeg` supplies seek/read/interrupt callbacks over the admitted handle.
-`video/output` submits timestamped stereo PCM to WASAPI, whose clock drives
-video presentation. Audio-only files use the IStream in `video/stream`.
-`app/video` prepares the Slint shared pixel buffer on the worker, applies a
-generation guard on the UI and presents frames without a UI-thread pixel copy. None of these decoder modules imports UI.
-
-Switching files stops old playback. Videos are never preloaded, cached as whole
-frame sequences or started by folder enumeration. Video metadata and frames
-cross one latest-update slot; state-only updates retain the pending frame.
-The displayed file, bitmap and view stay unchanged until a first video frame
-or ready audio state arrives. Metadata-only video updates do not authorize
-copy/delete actions. An unsuccessful open retains the previous bitmap with a
-failure notice. The worker reuses one capped spare RGBA allocation and counts
-decode/upload work within its frame-poll interval.
-Image handling keeps the existing decode worker/cache. Native calls are not
-forcibly interrupted; FFmpeg's IO and demux interrupt callbacks check revision
-and shutdown. The UI ignores old generations while the worker releases
-old engine resources. A slow native operation can delay the next video request.
-
-Frameless edge/corner resizing applies window bounds from pointer events,
-without entering a native modal resize loop. This keeps frame delivery active;
-minimum dimensions and DPI changes are handled in `app/resize`.
-
-Recycling a video sends Stop and waits for its resource-release acknowledgement
-on the Shell worker. The UI remains responsive. Registration writes only the
-application's documented per-user Capabilities/ProgID/OpenWith entries; Windows
-owns default selection. See [FILE_ASSOCIATIONS.md](FILE_ASSOCIATIONS.md).
+`kova_thumbnails.dll` is an `IInitializeWithStream` provider and decodes in the isolated host process
+of the Explorer. PNG, JPEG, GIF, BMP, TIFF and ICO go on to the provider of Windows, so they look as before.

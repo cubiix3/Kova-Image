@@ -1,0 +1,549 @@
+namespace kova.ui
+
+const WM_DEVICE: u32 = 0x8001
+
+@c_fn("kova_wndproc")
+fn wndproc(h: u64, m: u32, w: u64, l: i64) -> i64 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, D3d, Sym, Acc, kova.image.Kern, kova.shell.Ops, kova.shell.Registry } {
+        let raw = kova.sys.Win.get_long(h, -21)
+        if m == 0x83 && w != 0 { return client_size(h, w, l) }
+        if raw == 0 { return kova.sys.Win.def_proc(h, m, w, l) }
+        if m == 0x82 { let _ = kova.sys.Win.set_long(h, -21, 0) }
+        let r = std.hot.try_with_box_mut<App, Option<i64>>(raw) { mut a => a.message(m, w, l) }
+        let out = r ?? .None
+        outer_work(raw)
+        if out is .Some(v) { v } else { kova.sys.Win.def_proc(h, m, w, l) }
+    }
+}
+/// Creates the hardware device away from the UI thread: graphics drivers take 100 ms and more for it.
+@c_fn("kova_device_thread")
+fn device_thread(hwnd: u64) -> u32 {
+    provide { std.Unsafe, kova.sys.Win, D3d } {
+        let d = make_device(false)
+        let _ = kova.sys.Win.post(hwnd, WM_DEVICE, d, 0)
+        0
+    }
+}
+
+/// The client area takes over the title bar, but keeps the invisible resize borders at the other edges.
+fn client_size(h: u64, w: u64, l: i64) -> i64 needs { kova.sys.Raw } {
+    let p = l.to_u64()
+    let top = kova.sys.rdi32(p, 4)
+    let r = kova.sys.Win.def_proc(h, 0x83, w, l)
+    let style = kova.sys.Win.get_long(h, -16)
+    if style & 0x40000 != 0 {
+        let extra: i32 = 0
+        if kova.sys.Win.is_zoomed(h) != 0 {
+            let dpi = kova.sys.Win.dpi_for_window(h)
+            extra = kova.sys.Win.system_metric_dpi(33, dpi) + kova.sys.Win.system_metric_dpi(92, dpi)
+        }
+        kova.sys.wri32(p, 4, top + extra)
+    }
+    r
+}
+
+fn low(l: i64) -> i32 { ((l & 0xFFFF) ^ 0x8000).to_i32() - 0x8000 }
+fn high(l: i64) -> i32 { ((l >> 16 & 0xFFFF) ^ 0x8000).to_i32() - 0x8000 }
+
+fn App.local(a: App, l: i64) -> (f32, f32) needs { kova.sys.Raw } {
+    let p = kova.sys.Point { x: low(l), y: high(l) }
+    let _ = kova.sys.Win.screen_to_client(a.hwnd, mut p)
+    (p.x.to_f32(), p.y.to_f32())
+}
+fn held(k: i32) -> bool needs { kova.sys.Win } { kova.sys.Win.key_state(k) < 0 }
+
+/// Handles a window message. `.None` leaves it to Windows.
+fn App.message(mut a: App, m: u32, w: u64, l: i64) -> Option<i64> needs { Ui } {
+    match m {
+        0x0F => {
+            let _ = kova.sys.Win.validate(a.hwnd, 0)
+            a.dirty = true
+            a.frame()
+            return .Some(0)
+        }
+        0x14 => return .Some(1)
+        0x05 => {
+            // SIZE_MINIMIZED
+            if w == 1 { return .Some(0) }
+            a.dirty = true
+            a.frame()
+            return .Some(0)
+        }
+        0x02E0 => {
+            a.dpi = (if a.fixed_dpi != 0 { a.fixed_dpi } else { (w & 0xFFFF).to_u32() }).to_f32() / 96.0
+            a.applied()
+            let p = l.to_u64()
+            let x = kova.sys.rdi32(p, 0)
+            let y = kova.sys.rdi32(p, 4)
+            a.outer.push(.Popup(-3, 0))
+            a.before.normal = kova.sys.Rect { l: x, t: y, r: kova.sys.rdi32(p, 8), b: kova.sys.rdi32(p, 12) }
+            return .Some(0)
+        }
+        0x24 => {
+            let s = a.dpi
+            let p = l.to_u64()
+            kova.sys.wr32(p, 24, (640.0 * s).to_u32())
+            kova.sys.wr32(p, 28, (420.0 * s).to_u32())
+            kova.sys.wr32(p, 32, 16384)
+            kova.sys.wr32(p, 36, 16384)
+            return .Some(0)
+        }
+        // WM_GETOBJECT for OBJID_CLIENT
+        0x3D => {
+            if l & 0xFFFF_FFFF != 0xFFFF_FFFC { return .None }
+            return .Some(accessible(mut a.acc, a.hwnd, w))
+        }
+        0x84 => return .Some(a.hit_test(l))
+        0x20 => {
+            if l & 0xFFFF != 1 { return .None }
+            if a.cursor_off {
+                let _ = kova.sys.Win.set_cursor(0)
+                return .Some(1)
+            }
+            let id: u64 = match a.hot { .Edge => 32644, .Field => 32513, _ => 32512 }
+            if a.down is .Picture && a.moved { id = 32646 }
+            let _ = kova.sys.Win.set_cursor(kova.sys.Win.load_cursor(0, id))
+            return .Some(1)
+        }
+        0x0200 => {
+            let t = kova.sys.TrackMouse { size: 24, flags: 2, hwnd: a.hwnd, hover: 0 }
+            let _ = kova.sys.Win.track_mouse(mut t)
+            a.mouse_move(low(l).to_f32(), high(l).to_f32())
+            return .Some(0)
+        }
+        0x02A3 => {
+            if a.down is .Nothing { a.leave() }
+            return .Some(0)
+        }
+        0xA0 => {
+            // Over the maximize button Windows shows its snap layouts, so the button is no client area.
+            let (x, y) = a.local(l)
+            let t = kova.sys.TrackMouse { size: 24, flags: 0x12, hwnd: a.hwnd, hover: 0 }
+            let _ = kova.sys.Win.track_mouse(mut t)
+            a.mouse_move(x, y)
+            return .None
+        }
+        0x02A2 => {
+            a.leave()
+            return .None
+        }
+        0xA1 | 0xA3 => {
+            if w == 9 {
+                a.down = .Maximize
+                a.dirty = true
+                return .Some(0)
+            }
+            if a.popup is .Some(_) {
+                a.popup = .None
+                a.dirty = true
+            }
+            return .None
+        }
+        0xA2 => {
+            if w == 9 {
+                if a.down is .Maximize { a.outer.push(.Maximize) }
+                a.down = .Nothing
+                a.dirty = true
+                return .Some(0)
+            }
+            return .None
+        }
+        0x0201 | 0x0203 => {
+            a.mouse_move(low(l).to_f32(), high(l).to_f32())
+            a.mouse_down(m == 0x0203)
+            if !(a.down is .Nothing) { let _ = kova.sys.Win.capture(a.hwnd) }
+            return .Some(0)
+        }
+        0x0202 => {
+            a.mouse_move(low(l).to_f32(), high(l).to_f32())
+            a.mouse_up()
+            a.outer.push(.Release)
+            return .Some(0)
+        }
+        0x0215 => {
+            a.down = .Nothing
+            a.dirty = true
+            return .Some(0)
+        }
+        0x0205 => {
+            a.mouse_move(low(l).to_f32(), high(l).to_f32())
+            if a.dlg is .Closed { if a.hit_at(a.mx, a.my) is .Picture | .Film(_) {
+                let v = a.context()
+                a.open_menu(move v, a.mx, a.my, -1)
+            } else { a.popup = .None } }
+            a.dirty = true
+            return .Some(0)
+        }
+        0x0208 => {
+            a.run(.Fullscreen)
+            return .Some(0)
+        }
+        0x020C => {
+            a.run(if w >> 16 & 0xFFFF == 1 { .Prev } else { .Next })
+            return .Some(1)
+        }
+        0x020A => {
+            let (x, y) = a.local(l)
+            a.mouse_move(x, y)
+            a.wheel_by(high((w & 0xFFFF_FFFF).to_i64()), w & 8 != 0, w & 4 != 0)
+            return .Some(0)
+        }
+        0x0100 | 0x0104 => {
+            let alt = m == 0x0104 && l & 0x2000_0000 != 0
+            if a.key_down((w & 255).to_u32(), held(17), held(16), alt) { return .Some(0) }
+            return .None
+        }
+        0x0102 => {
+            a.typed((w & 0xFFFF).to_u16())
+            return .Some(0)
+        }
+        // Alt plus a used shortcut must not beep.
+        0x0106 => return .Some(0)
+        0x0112 => {
+            if w & 0xFFF0 == 0xF100 && l == 0 && a.l.title.h > 0.0 && a.dlg is .Closed {
+                a.open_title(0)
+                return .Some(0)
+            }
+            return .None
+        }
+        0x0233 => {
+            let buf = kova.sys.units(32768)
+            let n = kova.sys.Win.drag_query(w, 0, mut buf, 32768)
+            kova.sys.Win.drag_finish(w)
+            if n > 0 { a.outer.push(.OpenPath(kova.sys.from_wide(buf))) }
+            return .Some(0)
+        }
+        0x7E => {
+            if a.find_screen() { a.recolor() }
+            return .None
+        }
+        0x1A => {
+            a.applied()
+            return .None
+        }
+        0x86 => {
+            a.active = w != 0
+            a.dirty = true
+            return .None
+        }
+        0x08 => {
+            a.popup = .None
+            a.kbd = false
+            a.dirty = true
+            return .None
+        }
+        0x0231 => {
+            let _ = kova.sys.Win.set_timer(a.hwnd, TIMER_PUMP, 15, 0)
+            return .None
+        }
+        0x0232 => {
+            let _ = kova.sys.Win.kill_timer(a.hwnd, TIMER_PUMP)
+            if a.find_screen() { a.recolor() }
+            return .None
+        }
+        0x0113 => {
+            a.timer(w)
+            return .Some(0)
+        }
+        WM_DEVICE => {
+            a.new_device(w)
+            return .Some(0)
+        }
+        0x10 => {
+            a.outer.push(.Close)
+            return .Some(0)
+        }
+        0x02 => {
+            a.exit = true
+            kova.sys.Win.post_quit(0)
+            return .Some(0)
+        }
+        _ => return .None
+    }
+}
+fn App.leave(mut a: App) {
+    a.mx = -1.0
+    a.my = -1.0
+    a.tip_on = false
+    if !(a.hot is .Nothing) {
+        a.hot = .Nothing
+        a.dirty = true
+    }
+}
+fn App.hit_test(a: App, l: i64) -> i64 needs { Ui } {
+    let (x, y) = a.local(l)
+    let free = !a.fullscreen
+    let zoomed = kova.sys.Win.is_zoomed(a.hwnd) != 0
+    if x < 0.0 || y < 0.0 || x >= a.w || y >= a.h {
+        if !free { return 1 }
+        let left = x < 0.0
+        let right = x >= a.w
+        if y >= a.h { return if left { 16 } else if right { 17 } else { 15 } }
+        return if left { 10 } else if right { 11 } else { 12 }
+    }
+    if free && !zoomed && y < 5.0 * a.dpi { return if x < 9.0 * a.dpi { 13 } else if x > a.w - 9.0 * a.dpi { 14 } else { 12 } }
+    let act = a.hit_at(x, y)
+    if act is .Maximize { return 9 }
+    if act is .Nothing && y < a.l.title.h { return 2 }
+    1
+}
+fn App.timer(mut a: App, id: u64) needs { Ui } {
+    if id == TIMER_PUMP {
+        a.replies()
+        a.frame()
+        return
+    }
+    let _ = kova.sys.Win.kill_timer(a.hwnd, id)
+    if id == TIMER_TOAST {
+        if kova.sys.Win.tick() + 30 >= a.toast_until {
+            a.toast = ""
+            a.dirty = true
+        }
+    } else if id == TIMER_SLIDE { if a.slideshow {
+        // A running video is shown to its end.
+        if a.waiting || (a.player.on && a.player.kind != 3 && !a.player.ended && !a.player.paused) { let _ = kova.sys.Win.set_timer(a.hwnd, TIMER_SLIDE, 500, 0) } else {
+            let before = a.index
+            a.go(a.index + 1)
+            if a.index == before { a.run(.Slideshow) }
+        }
+    } } else if id == TIMER_STALE { a.stale() } else if id == TIMER_FOLDER { a.scan() } else if id == TIMER_TIP {
+        if a.set.on("tooltips") && a.mx >= 0.0 && a.popup is .None {
+            a.tip_on = true
+            a.dirty = true
+        }
+    } else if id == TIMER_HIDE { if a.fullscreen && a.popup is .None && a.dlg is .Closed && a.set.on("auto_hide") && a.down is .Nothing {
+        a.overlay = false
+        a.cursor_off = true
+        a.dirty = true
+        let _ = kova.sys.Win.set_cursor(0)
+    } } else if id == TIMER_SAVE { a.save() }
+}
+
+// Graphics device
+
+fn App.drop_textures(mut a: App) needs { Ui } {
+    kova.sys.release(mut a.main.bmp)
+    kova.sys.release(mut a.pin.bmp)
+    kova.sys.release(mut a.hist_bmp)
+    kova.sys.release(mut a.player.bmp)
+    for k in a.thumbs.keys() {
+        let t = a.thumbs.take_or(k, Thumb {})
+        kova.sys.release(mut t.bmp)
+        let _ = a.thumbs.put(k, move t)
+    }
+}
+fn App.use_device(mut a: App, dev: u64, software: bool) -> bool needs { Ui } {
+    a.drop_textures()
+    a.g.detach()
+    a.dirty = true
+    if !a.g.attach(dev, a.hwnd, software) { return false }
+    if a.player.on && a.player.held >= 0 { a.take_frame(a.player.held.to_u32()) }
+    true
+}
+fn App.new_device(mut a: App, dev: u64) needs { Ui } {
+    let d = dev
+    if d == 0 { return }
+    if a.set.word("renderer") == "software" {
+        kova.sys.release(mut d)
+        return
+    }
+    if !a.use_device(d, false) { a.fall_back() }
+    a.frame()
+}
+/// Software rendering always works, so the window never stays black.
+fn App.fall_back(mut a: App) needs { Ui } { let _ = a.use_device(make_device(true), true) }
+
+/// Paints when something changed.
+pub fn App.frame(mut a: App) needs { Ui } {
+    let r = kova.sys.Rect { l: 0, t: 0, r: 0, b: 0 }
+    let _ = kova.sys.Win.client_rect(a.hwnd, mut r)
+    if r.r <= 0 || r.b <= 0 || kova.sys.Win.is_iconic(a.hwnd) != 0 { return }
+    if r.r.to_u32() != a.g.w || r.b.to_u32() != a.g.h { a.dirty = true }
+    if !a.dirty { return }
+    if a.g.dc == 0 { a.fall_back() }
+    a.w = r.r.to_f32()
+    a.h = r.b.to_f32()
+    let from = kova.sys.now_us()
+    if a.g.resize(r.r.to_u32(), r.b.to_u32()) && a.paint() { a.lost = 0 } else {
+        a.lost += 1
+        if a.lost > 4 { return }
+        // Driver update, removed card or a crashed driver: start over, first with the card again.
+        let hard = a.lost < 2 && a.set.word("renderer") != "software"
+        if !hard || !a.use_device(make_device(false), false) { a.fall_back() }
+        a.dirty = true
+        return
+    }
+    if a.measure.len() > 0 { a.times.push((from, kova.sys.now_us() - from)) }
+    if a.kbd || a.popup is .Some(_) {
+        let f = a.focused()
+        if f != a.told && f > 0 { Acc.event(0x8005, a.hwnd, -4, f.to_i32()) }
+        a.told = f
+    }
+    if a.need_present {
+        a.need_present = false
+        a.outer.push(.Title)
+        a.shown_ms = (kova.sys.now_us() - a.want_at).to_f64() / 1000.0
+        if a.l.status.h > 0.0 { a.dirty = true }
+    }
+}
+/// Work that may wait until the picture is on screen.
+fn App.later(mut a: App) needs { Ui } {
+    if a.side && a.tab == 0 && !a.waiting && a.l.side.w > 0.0 { a.histogram() }
+    a.next_thumb()
+    if a.set.changed {
+        a.set.changed = false
+        let _ = kova.sys.Win.set_timer(a.hwnd, TIMER_SAVE, 800, 0)
+    }
+}
+
+// Start, loop and end
+
+fn App.save(mut a: App) needs { Ui } {
+    a.set.changed = false
+    let view = "${a.view_mode},${if a.side { 1u32 } else { 0u32 }},${a.tab},${if a.film { 1u32 } else { 0u32 }}"
+    if a.set.on("remember_view") { a.set.keep("view", view) }
+    a.set.changed = false
+    save_text(a.data, "settings.conf", a.set.write())
+    let f = ""
+    if a.set.on("remember_favorites") { for p in a.favorites { f.push("$p\n") } }
+    save_text(a.data, "favorites.txt", f)
+}
+
+/// Opens the window and runs until it closes. `file` may be empty.
+/// `measure` names a folder for `frames.tsv`: start and length of every frame in microseconds.
+pub fn view(exe: str, file: str, software: bool, dpi: u32, measure: str, t0: u64) needs { Ui } {
+    let _ = kova.sys.Win.dpi_context(-4)
+    let _ = kova.sys.Win.ole_init(0)
+    let set = Settings { list: options() }
+    let data = data_folder(exe)
+    set.read(load_text("$data\\settings.conf", 65536))
+    if software { set.list[set.index("renderer")].value = 1 }
+    let keys = set.key_map()
+    let mem = kova.sys.MemoryStatusEx { len: 64, load: 0, total_phys: 0, avail_phys: 0, total_page: 0, avail_page: 0, total_virtual: 0, avail_virtual: 0, avail_ext: 0 }
+    let _ = kova.sys.Win.memory_status(mut mem)
+    let half = mem.avail_phys / 2
+    let none = at(0.0, 0.0, 0.0, 0.0)
+    let rect = kova.sys.Rect { l: 0, t: 0, r: 0, b: 0 }
+    let app = App {
+        g: Gfx {}, set: move set, keys: move keys, exe: exe.clone(), data
+        l: Layout { title: none, tools: none, image: none, side: none, film: none, status: none, media: none }
+        fixed_dpi: dpi, measure: measure.clone(), field: Field {}, list: Listing {}, want: Key { path: "" }, main: Pane {}, pin: Pane {}
+        player: Player { w: kova.ipc.Worker {} }
+        before: kova.sys.WindowPlacement { len: 44, flags: 0, show: 1, min: kova.sys.Point { x: 0, y: 0 }, max: kova.sys.Point { x: 0, y: 0 }, normal: rect }
+        budget: if half > 0x2_0000_0000 { 0x2_0000_0000 } else if half < 0x1000_0000 { 0x1000_0000 } else { half }
+    }
+    for line in load_text("${app.data}\\favorites.txt", 1_000_000).split("\n") { if line.len() > 0 { app.favorites.push(line.clone()) } }
+    app.restore_view()
+    // The decoder starts before the window, so both get ready at the same time.
+    app.w = 1280.0
+    app.h = 800.0
+    if file.len() > 0 { app.open(file) } else { app.ensure(1) }
+    app.want_at = t0
+    let raw = std.hot.box_new(move app)
+    let hwnd = make_window(raw)
+    let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a => a.start(hwnd) }
+    loop_messages(raw)
+    let gone = std.hot.try_box_take<App>(raw)
+    if gone is .Some(a) {
+        for s in a.slots {
+            let w = s.w
+            w.stop()
+        }
+        let p = a.player.w
+        p.stop()
+        if a.measure.len() > 0 {
+            let t = ""
+            for (from, us) in a.times { t.push("$from\t$us\n") }
+            save_text(a.measure, "frames.tsv", t)
+        }
+    }
+}
+fn App.restore_view(mut a: App) {
+    let w = a.set.word("start_view")
+    if w == "extended" { a.mode(1) } else if w == "minimal" { a.mode(2) } else if w == "last" {
+        let v: Vec<u32> = []
+        for p in a.set.state_of("view").split(",") { v.push(std.num.parse_u32(p) ?? 0) }
+        if v.len() >= 4 {
+            a.mode(if v[0] < 4 { v[0] } else { 0 })
+            if v[0] != 2 {
+                a.side = v[1] == 1
+                a.tab = if v[2] == 1 { 1 } else { 0 }
+                a.film = v[3] == 1
+            }
+            a.view_mode = v[0]
+        }
+    }
+}
+
+fn make_window(raw: u64) -> u64 needs { Ui } {
+    let inst = kova.sys.Win.module(0)
+    let class = kova.sys.wide("KovaImageWindow")
+    let icon = kova.sys.Win.load_icon(inst, 1, 1, 0, 0, 0x8040)
+    let wc = kova.sys.WndClassEx { size: 80, style: 8, wndproc: Sym.wndproc().raw(), cls_extra: 0, wnd_extra: 0, instance: inst, icon, cursor: 0, background: 0, menu_name: 0, class_name: kova.sys.Win.addr16(class, 0, 0), icon_sm: icon }
+    let _ = kova.sys.Win.register_class(mut wc)
+    let at_state = std.hot.try_with_box_mut<App, str>(raw) { mut a => if a.set.on("remember_window") { a.set.state_of("window") } else { "" } } ?? ""
+    let v: Vec<i32> = []
+    for p in at_state.split(",") { v.push(std.num.parse_i32(p) ?? 0) }
+    let x = 0x8000_0000i64
+    let known = v.len() >= 5 && v[2] >= 300 && v[3] >= 200
+    if known {
+        let r = kova.sys.Rect { l: v[0], t: v[1], r: v[0] + v[2], b: v[1] + v[3] }
+        if kova.sys.Win.monitor_from_rect(r, 0) == 0 { known = false }
+    }
+    let title = kova.sys.wide("Kova Image")
+    let h = kova.sys.Win.create_window(0x10, class, title, 0x00CF_0000, if known { v[0] } else { -2_147_483_648 }, if known { v[1] } else { 0 }, if known { v[2] } else { 1280 }, if known { v[3] } else { 820 }, 0, 0, inst, 0)
+    let _ = kova.sys.Win.set_long(h, -21, raw)
+    if known && v[4] == 1 { let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a => { a.before.show = 3 ; true } } }
+    h
+}
+fn App.start(mut a: App, hwnd: u64) -> bool needs { Ui } {
+    a.hwnd = hwnd
+    a.dpi = (if a.fixed_dpi != 0 { a.fixed_dpi } else { kova.sys.Win.dpi_for_window(hwnd) }).to_f32() / 96.0
+    kova.sys.Win.drag_accept(hwnd, 1)
+    if !a.g.start() { return false }
+    a.applied()
+    if a.find_screen() { a.recolor() }
+    a.side_t = if a.side { 1.0 } else { 0.0 }
+    a.film_t = if a.film { 1.0 } else { 0.0 }
+    if !a.g.attach(make_device(true), hwnd, true) { return false }
+    if a.set.word("renderer") != "software" {
+        let t = kova.sys.Win.create_thread(0, 0, Sym.device_thread().raw(), hwnd, 0, 0)
+        let _ = kova.sys.Win.close(t)
+    }
+    a.outer.push(.Popup(-4, a.before.show.to_i32()))
+    true
+}
+
+fn loop_messages(raw: u64) needs { Ui } {
+    let m = kova.sys.Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, x: 0, y: 0, extra: 0 }
+    outer_work(raw)
+    while true {
+        while kova.sys.Win.peek(mut m, 0, 0, 0, 1) != 0 {
+            if m.message == 0x12 { return }
+            let _ = kova.sys.Win.translate(m)
+            let _ = kova.sys.Win.dispatch(m)
+        }
+        let hs: Vec<u64> = []
+        let folder = false
+        let again = std.hot.try_with_box_mut<App, bool>(raw) { mut a =>
+            a.replies()
+            a.frame()
+            if !a.dirty { a.later() }
+            for s in a.slots { if s.w.ev_rep != 0 { hs.push(s.w.ev_rep) } }
+            for s in a.slots { if s.w.process != 0 && s.kind != 0 { hs.push(s.w.process) } }
+            if a.player.w.ev_rep != 0 {
+                hs.push(a.player.w.ev_rep)
+                if a.player.on { hs.push(a.player.w.process) }
+            }
+            if a.watch != 0 {
+                hs.push(a.watch)
+                folder = true
+            }
+            a.dirty && kova.sys.Win.is_iconic(a.hwnd) == 0
+        } ?? false
+        outer_work(raw)
+        if again { continue }
+        let r = kova.sys.Win.msg_wait(hs.len().to_u32(), hs, 0xFFFF_FFFF, 0x1CFF, 4)
+        if folder && r.to_u64() + 1 == hs.len() { let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a => { a.folder_changed() ; true } } }
+    }
+}

@@ -1,0 +1,29 @@
+namespace kova.ui
+
+pub const BG: u32 = 0x191B1E
+pub const BAR: u32 = 0x191B1F
+pub const CANVAS: u32 = 0x111215
+pub const SIDE: u32 = 0x1A1C20
+pub const FILM: u32 = 0x131417
+pub const SEP: u32 = 0x2A2C30
+pub const SEP_FILM: u32 = 0x34373A
+pub const SEP_SIDE: u32 = 0x2E3034
+pub const BORDER: u32 = 0x3B3E43
+pub const TEXT: u32 = 0xF1F2F4
+pub const TEXT2: u32 = 0xC0C4CA
+pub const OFF: u32 = 0x777D86
+pub const ACCENT: u32 = 0x28A9F5
+pub const HOVER: u32 = 0x2B2E32
+pub const PRESS: u32 = 0x363A40
+pub const SELECT: u32 = 0x1D2A38
+pub const ERROR: u32 = 0xE46A6A
+pub const WARN: u32 = 0xDDAA55
+pub const POPUP: u32 = 0x1F2125
+
+pub const T15: Style = Style { size: 16.9, weight: 400, wrap: false }
+pub const T14: Style = Style { size: 15.8, weight: 400, wrap: false }
+pub const T13: Style = Style { size: 14.5, weight: 400, wrap: false }
+pub const TB: Style = Style { size: 19.2, weight: 600, wrap: false }
+/// Rows and buttons of the sidebar.
+pub const TS: Style = Style { size: 16.7, weight: 400, wrap: false }
+pub const TH: Style = Style { size: 22.0, weight: 600, wrap: false }

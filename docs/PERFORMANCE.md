@@ -1,103 +1,81 @@
-# Reproducible performance measurements
+# Performance
 
-Use release builds and the same image corpus, window size, renderer, power plan
-and machine. Record Windows build, CPU/GPU, driver, display scale and memory.
-Generated fixtures contain no private images and are reproducible from source.
+Measured on 31 December 2026 with `scripts/bench.py` on one machine: 32 threads, NVIDIA GeForce
+RTX 4080 Super, Windows 11, SSD, window 1672 × 941 on a 240 Hz monitor. Each variant ran alone with the
+same generated pictures. Times count from the start of the process to the picture on the screen.
 
-```powershell
-.\scripts\cargo-msvc.ps1 build --locked --release --bins --examples
-.\target\release\examples\fixtures.exe artifacts\fixtures
-.\target\release\kova-bench.exe artifacts\fixtures\image1.jpg artifacts\fixtures\image2.png artifacts\fixtures\image10.webp artifacts\fixtures\image20-large.png
-.\scripts\measure.ps1 -Image artifacts\fixtures\image1.jpg -Runs 10
-.\scripts\measure.ps1 -Image artifacts\fixtures\image1.jpg -Runs 10 -Software
-.\scripts\runtime-measure.ps1 -Animation artifacts\fixtures\image3.gif -SecondsPerPhase 10
-```
+- **A** version 0.3.0 (Rust, Slint)
+- **B** first Blood version, minimal view
+- **C** first Blood version with sidebar, histogram and filmstrip
+- **D** version 1.0.0 with sidebar, histogram and filmstrip
 
-`kova-bench --fit 1920x1080 <files>` decodes at the size a window of that many
-pixels needs, as the viewer does; without `--fit` it decodes at full size.
-`kova-bench` reports file-open + decode wall time, dimensions, frame count and
-retained RGBA bytes. It does not measure rendering or OS-cold reads.
-`--measure <output.json>` records process-main to the first completed render
-whose frame started with a loaded image. `measure.ps1` adds external launch-to-
-observation latency, peak working set and private bytes. The external value
-includes 20 ms observation granularity and process-launch overhead. No per-frame
-logging or measurement runs during ordinary release use.
+| | A | B | C | D |
+| --- | ---: | ---: | ---: | ---: |
+| Window visible, median / P95, ms | 172 / 178 | 47 / 52 | 51 / 54 | 47 / 59 |
+| First picture, median / P95, ms | 263 / 274 | 133 / 138 | 132 / 139 | 126 / 140 |
+| Next picture, preloaded, ms | 19.0 / 24.2 | 13.0 / 17.5 | 11.3 / 14.9 | 9.2 / 14.1 |
+| Previous picture, cached, ms | 18.5 / 29.3 | 4.9 / 13.4 | 8.0 / 15.1 | 7.1 / 12.8 |
+| Idle processor, % of one core | 0.78 | 0.0 | 0.0 | 0.0 |
+| Idle graphics, % | 0.0 | 0.0 | 0.0 | 0.0 |
+| Graphics memory, dedicated + shared, MB | 85 + 27 | 34 + 10 | 45 + 7 | 45 + 7 |
+| Working set after start / after 45 pictures, MB | 127 / 318 | 127 / 310 | 139 / 320 | 138 / 318 |
+| Private memory after start / after 45 pictures, MB | 182 / 374 | 161 / 143 | 220 / 203 | 215 / 199 |
+| Processes / threads / handles | 1 / 16 / 390 | 5 / 101 / 921 | 5 / 134 / 952 | 5 / 135 / 955 |
+| Program file, MB | 23.5 | 2.0 | 2.0 | 2.0 (codecs 37 MB) |
 
-Slint's software renderer does not expose the rendering notifier. In that mode,
-the JSON explicitly reports `first_render_ms: null` and `image_ready_ms` (decoded
-image submitted to the UI). Do not compare this value to hardware first-render
-completion as if they measured the same event.
+The targets were a warm start below 100 ms, a first picture below 200 ms and cached navigation below
+10 ms. The medians meet all three. The P95 of cached navigation is above 10 ms.
 
-The first process after building is not necessarily disk-cold. Use a fresh boot
-or a controlled Windows VM for a cold-start experiment; document how the OS cache
-was handled. Do not label repeated launches "cold startup".
+**The new version is worse in one respect:** separate decoder processes cost threads and handles.
 
-## Navigation and animation protocol
+## Work per frame, version D
 
-1. Open the generated corpus and wait for next/previous preloads.
-2. Measure repeated next/previous operations separately from uncached navigation.
-3. Navigate a larger corpus repeatedly; sample private bytes and working set.
-4. Record peak RAM for `image20-large.png`, including UI texture upload.
-5. Measure process CPU seconds over 30 seconds of GIF playback, then the same
-   paused and minimized. Divide CPU time by elapsed time; state whether reporting
-   one logical CPU or machine-wide percentage.
-6. Try rapid navigation during a large uncached load; assert the requested file
-   is the one displayed and record latency outliers, not just an average.
+| | Median | P95 | P99 |
+| --- | ---: | ---: | ---: |
+| Zoom | 1.0 ms | 3.1 ms | 4.5 ms |
+| Pan | 1.0 ms | 2.8 ms | 4.0 ms |
+| Filmstrip | 1.0 ms | 4.2 ms | 5.9 ms |
+| Open settings | 1.1 ms | 3.8 ms | 3.8 ms |
+| Resize | 2.4 ms | 5.8 ms | 7.0 ms |
+| Sidebar slides in | 4.2 ms | 4.2 ms | 4.3 ms |
 
-Current automated tooling covers per-format decode, first-render/startup/RAM,
-and GIF CPU/private-memory sampling while playing, paused and minimized.
-Cached-vs-uncached end-to-end navigation, long-session RAM and truly
-cold startup still need a dedicated benchmark harness. The new image formats
-were measured once on a 12 MP generated picture; see
-[MEASUREMENTS.md](MEASUREMENTS.md#image-formats-added-2026-10). No performance
-superiority is claimed.
+The sidebar number is the wait for the monitor (4.2 ms at 240 Hz). Version A cannot be measured this way.
 
-## Visual/interaction verification
+## Decoding, 12 megapixels
 
-```powershell
-.\scripts\cargo-msvc.ps1 build --locked --bin kova-image
-python -m pip install Pillow
-python scripts\ui-smoke.py
-```
+Median of `scripts/decode_times.py`, including colour conversion and levels.
 
-The local smoke harness uses original generated fixtures, sends window messages
-to its own viewer, and captures Slint's renderer through a debug-only hook.
-It does not capture the user's desktop. Outputs go to ignored `artifacts/`.
-It covers navigation, natural order, fit/zoom, transforms, fullscreen, animation,
-information UI and small-window resize. This is a local test, not an unattended
-desktop test on GitHub's hosted runner.
+| | ms | | ms | | ms |
+| --- | ---: | --- | ---: | --- | ---: |
+| JPEG | 35 | JPEG 2000 | 184 | DDS BC1 | 21 |
+| JPEG, progressive | 60 | TIFF, LZW | 45 | DDS BC7 | 45 |
+| PNG | 49 | BMP | 13 | PSD | 21 |
+| WebP | 92 | TGA, RLE | 18 | HEIC, one picture | 492 |
+| AVIF | 44 | GIF | 91 | DNG, default view | 276 |
+| JPEG XL | 95 | PFM | 90 | DNG, developed | 1121 |
 
-The redesigned interface also checks Tab/Space activation, active fit modes,
-fullscreen auto-hide/wake, popup dismissal without leaving fullscreen, and the
-640 × 420 minimum layout. The harness keeps its window in the background and
-uses only its own HWND. Additional visual states can be captured with
-`--state=empty`, `--state=missing`, `--state=corrupted` and `--state=long-name`.
-Each checks the expected state and keyboard focus at minimum size.
+HEIC files of phones consist of tiles and decode in parallel. The test file is a single HEVC picture,
+the slowest form.
 
-`--state=chrome` checks windowed auto-hide without changing viewport or image
-geometry, feedback while controls are hidden and its expiry, Tab recovery,
-focus/menu/drag retention, and panning beside the floating controls. Run it
-with both the default renderer and `--software` after interaction changes.
+## Large pictures
 
-`--state=resize` drags all eight window edges/corners through window input,
-checks anchored minimum bounds and verifies that resizing does not pan the
-image. `--state=video-loading` delays native open in a debug build, verifies
-retained pixels/zoom and the Shell action gate, cancels that generation, then
-checks successful first-frame adoption and retention after a failed open. The
-reference image waits for zoom refinement before comparing captured pixels.
-Both scenarios support `--software` and use generated files only.
+| | Megapixels | First view | 100 % sharp |
+| --- | ---: | ---: | ---: |
+| JPEG | 100 / 250 / 500 | 245 / 303 / 477 ms | 419 / 923 / 1791 ms |
+| PNG | 100 / 250 / 500 | 307 / 505 / 957 ms | 334 / 529 / 981 ms |
+| TIFF, uncompressed | 100 | 291 ms | 314 ms |
+| TIFF, tiled | 1000 | 1208 ms | 1231 ms |
 
-The opt-in `video_probe --pacing` plays a generated 60 fps clip while simulating
-a 10 ms upload callback. It measures frame deliveries under that workload;
-it is not a display-vsync or end-to-end smoothness measurement. Run it without
-compilation or other performance workloads in parallel. See
-[video measurements](VIDEO_MEASUREMENTS.md) for the observed comparison.
-`--state=pinned` verifies that disabling auto-hide retains the controls in both
-windowed and fullscreen viewing. Each run writes isolated test preferences.
+A folder with 100,000 files shows its first picture after 106 ms and its full count after 289 ms.
 
-Pass `--software` to repeat GUI checks on the fallback. Pass `--clipboard` only
-when willing to replace the clipboard with a generated fixture; that opt-in
-tests native Copy Path and Copy Image without reading previous clipboard data.
+## Playback
 
-See [the initial measurement record](MEASUREMENTS.md) for the observed local
-values and their limits.
+Deviation of frames from their time: median 0.14 ms, P95 0.35 ms for 1080p60 over 50 s with no dropped
+frame; the same for 4K60 HDR10. Sound and picture drift by 0.2 ms in 50 s. Seeking takes 25 ms on
+average. 4K60 HDR uses about 480 MB in software and 920 MB with hardware decoding. These numbers were
+taken with FFmpeg 9.0.2.
+
+## Not measured
+
+A cold start after a reboot, because the machine was not restarted; other graphics cards; monitors
+with 60 Hz; power use.

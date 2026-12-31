@@ -1,0 +1,446 @@
+namespace kova.codec
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Unknown
+    Jpeg
+    JpegLs
+    Png
+    Gif
+    Bmp
+    Dib
+    Ico
+    Cur
+    Ani
+    Icns
+    Webp
+    Avif
+    Heif
+    Jxl
+    Tiff
+    Jp2
+    Jxr
+    Svg
+    Psd
+    Xcf
+    OpenRaster
+    Exr
+    Hdr
+    Pfm
+    Pnm
+    Fits
+    Qoi
+    Farbfeld
+    Pcx
+    Xbm
+    Xpm
+    Xwd
+    Sgi
+    Sun
+    Dpx
+    Cineon
+    Iff
+    PhotoCd
+    Pgx
+    Wbmp
+    Dds
+    Tga
+    Ktx
+    Ktx2
+    Pvr
+    Raw
+    Video
+    Audio
+}
+
+pub fn kind_name(k: Kind) -> str {
+    match k {
+        .Unknown => "Unbekannt"
+        .Jpeg => "JPEG"
+        .JpegLs => "JPEG-LS"
+        .Png => "PNG"
+        .Gif => "GIF"
+        .Bmp | .Dib => "BMP"
+        .Ico => "ICO"
+        .Cur => "CUR"
+        .Ani => "ANI"
+        .Icns => "ICNS"
+        .Webp => "WebP"
+        .Avif => "AVIF"
+        .Heif => "HEIF"
+        .Jxl => "JPEG XL"
+        .Tiff => "TIFF"
+        .Jp2 => "JPEG 2000"
+        .Jxr => "JPEG XR"
+        .Svg => "SVG"
+        .Psd => "PSD"
+        .Xcf => "XCF"
+        .OpenRaster => "OpenRaster/Krita"
+        .Exr => "OpenEXR"
+        .Hdr => "Radiance HDR"
+        .Pfm => "PFM"
+        .Pnm => "PNM"
+        .Fits => "FITS"
+        .Qoi => "QOI"
+        .Farbfeld => "Farbfeld"
+        .Pcx => "PCX"
+        .Xbm => "XBM"
+        .Xpm => "XPM"
+        .Xwd => "XWD"
+        .Sgi => "SGI"
+        .Sun => "Sun Raster"
+        .Dpx => "DPX"
+        .Cineon => "Cineon"
+        .Iff => "IFF ILBM"
+        .PhotoCd => "Photo CD"
+        .Pgx => "PGX"
+        .Wbmp => "WBMP"
+        .Dds => "DDS"
+        .Tga => "TGA"
+        .Ktx => "KTX"
+        .Ktx2 => "KTX2"
+        .Pvr => "PVR"
+        .Raw => "Kamera-RAW"
+        .Video => "Video"
+        .Audio => "Audio"
+    }
+}
+
+/// Lower case text behind the last dot, without the dot.
+pub fn extension(name: str) -> str {
+    let b = std.bytes.of_str(name)
+    let i = b.len()
+    while i > 0 && b[i - 1] != '.' && b[i - 1] != '/' && b[i - 1] != '\\' { i -= 1 }
+    if i == 0 || b[i - 1] != '.' { return "" }
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(b[i..]))
+}
+fn among(e: str, list: str) -> bool { e.len() > 0 && std.text.contains(" $list ", " $e ") }
+
+const RAW_EXT: str = "3fr ari arw bay cap cr2 cr3 crw dcr dcs dng drf eip erf fff gpr iiq k25 kdc mdc mef mos mrw nef nrw orf ori pef ptx pxn raf raw rw2 rwl rwz sr2 srf srw x3f"
+
+/// Names the format of a file from its first bytes. `d` may be the whole file or its first 64 KB.
+/// The name only decides where the content leaves a choice.
+pub fn detect(d: [u8], name: str) -> Kind {
+    let e = extension(name)
+    if d.len() < 4 { return .Unknown }
+    let b0 = d[0]
+    let b1 = d[1]
+    if b0 == 0xFF && b1 == 0xD8 && d[2] == 0xFF { return if lossless_ls(d) { .JpegLs } else { .Jpeg } }
+    if b0 == 0x89 && tag(d, 1, "PNG\r\n") { return .Png }
+    if b0 == 0x8B && tag(d, 1, "JNG\r\n") { return .Unknown }
+    if tag(d, 0, "GIF87a") || tag(d, 0, "GIF89a") { return .Gif }
+    if tag(d, 0, "DDS ") { return .Dds }
+    if tag(d, 0, "RIFF") {
+        if tag(d, 8, "WEBP") { return .Webp }
+        if tag(d, 8, "ACON") { return .Ani }
+        if tag(d, 8, "WAVE") { return .Audio }
+        if tag(d, 8, "AVI ") { return .Video }
+        return .Unknown
+    }
+    if tag(d, 0, "RF64") && tag(d, 8, "WAVE") { return .Audio }
+    if tag(d, 4, "ftyp") { return iso(d, e) }
+    if be32(d, 0) == 12 && tag(d, 4, "JXL ") { return .Jxl }
+    if b0 == 0xFF && b1 == 0x0A { return .Jxl }
+    if (be32(d, 0) == 12 && tag(d, 4, "jP  ")) || be32(d, 0) == 0xFF4F_FF51 { return .Jp2 }
+    if b0 == 'I' && b1 == 'I' && d[2] == 0xBC { return .Jxr }
+    let t = tiff_family(d, e)
+    if !(t is .Unknown) { return t }
+    if tag(d, 0, "FUJIFILMCCD-RAW") || tag(d, 0, "FOVb") || (b0 == 0 && tag(d, 1, "MRM")) || (tag(d, 0, "II") && tag(d, 6, "HEAPCCDR")) || (tag(d, 0, "ARRI") && le32(d, 4) == 0x1234_5678) { return .Raw }
+    if tag(d, 0, "8BPS") && (be16(d, 4) == 1 || be16(d, 4) == 2) { return .Psd }
+    if tag(d, 0, "gimp xcf ") { return .Xcf }
+    if tag(d, 0, "PK") && d[2] == 3 && d[3] == 4 && (tag(d, 30, "mimetypeimage/openraster") || tag(d, 30, "mimetypeapplication/x-k") || among(e, "ora kra krz")) { return .OpenRaster }
+    if be32(d, 0) == 0x762F_3101 { return .Exr }
+    if tag(d, 0, "#?RADIANCE") || tag(d, 0, "#?RGBE") || (tag(d, 0, "#?") && among(e, "hdr pic rgbe xyze")) { return .Hdr }
+    if b0 == 'P' && (b1 == 'F' || b1 == 'f' || b1 == 'H' || b1 == 'h') && gap(d[2]) { return .Pfm }
+    if b0 == 'P' && b1 == 'G' && d[2] == ' ' && (d[3] == 'M' || d[3] == 'L') { return .Pgx }
+    if b0 == 'P' && b1 >= '1' && b1 <= '7' && (gap(d[2]) || d[2] == '#') && printable(d) { return .Pnm }
+    if tag(d, 0, "SIMPLE  =") { return .Fits }
+    if tag(d, 0, "qoif") && d.len() >= 14 && u8at(d, 12) >= 3 && u8at(d, 12) <= 4 { return .Qoi }
+    if tag(d, 0, "farbfeld") { return .Farbfeld }
+    if be32(d, 0) == 0x59A6_6A95 { return .Sun }
+    if b0 == 1 && b1 == 0xDA && d[2] <= 1 && (d[3] == 1 || d[3] == 2) { return .Sgi }
+    if tag(d, 0, "SDPX") || tag(d, 0, "XPDS") { return .Dpx }
+    if be32(d, 0) == 0x802A_5FD7 || le32(d, 0) == 0x802A_5FD7 { return .Cineon }
+    if b0 == 0xAB && tag(d, 1, "KTX 11") { return .Ktx }
+    if b0 == 0xAB && tag(d, 1, "KTX 20") { return .Ktx2 }
+    if (tag(d, 0, "PVR") && d[3] == 3) || (b0 == 3 && tag(d, 1, "RVP")) || (tag(d, 44, "PVR!") && le32(d, 0) == 52) { return .Pvr }
+    if tag(d, 0, "icns") { return .Icns }
+    if b0 == 0 && b1 == 0 && d[3] == 0 && (d[2] == 1 || d[2] == 2) && icon_dir(d) { return if d[2] == 1 { .Ico } else { .Cur } }
+    if tag(d, 0, "BM") && bmp_ok(d) { return .Bmp }
+    if tag(d, 0, "BA") && tag(d, 14, "BM") { return .Bmp }
+    if tag(d, 0, "FORM") {
+        if tag(d, 8, "ILBM") || tag(d, 8, "PBM ") || tag(d, 8, "ACBM") || tag(d, 8, "DEEP") || tag(d, 8, "RGBN") || tag(d, 8, "RGB8") { return .Iff }
+        if tag(d, 8, "AIF") { return .Audio }
+        return .Unknown
+    }
+    if tag(d, 2048, "PCD_IPI") { return .PhotoCd }
+    if tag(d, 0, "/* XPM") || tag(d, 0, "! XPM2") { return .Xpm }
+    if b0 == 0x1F && b1 == 0x8B { return if among(e, "svgz svg") { .Svg } else { .Unknown } }
+    let m = media(d, e)
+    if !(m is .Unknown) { return m }
+    if markup(d) { return .Svg }
+    if tag(d, 0, "#define") && seek(d, 0, 512, "_width") is .Some(_) { return .Xbm }
+    if among(e, "xbm") && seek(d, 0, 4096, "_width") is .Some(_) { return .Xbm }
+    if among(e, "xpm") && seek(d, 0, 4096, "XPM") is .Some(_) { return .Xpm }
+    if xwd_ok(d) { return .Xwd }
+    if pcx_ok(d) { return .Pcx }
+    if dib_ok(d) { return .Dib }
+    if tga_ok(d, among(e, "tga icb vda vst targa")) { return .Tga }
+    if e.eq("wbmp") && b0 == 0 && b1 == 0 { return .Wbmp }
+    if among(e, RAW_EXT) && !printable(d) { return .Raw }
+    .Unknown
+}
+
+fn gap(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+/// The first bytes of a PNM header are text in every variant.
+fn printable(d: [u8]) -> bool {
+    for i in 0..least(8, d.len()) { if d[i] != '\n' && d[i] != '\r' && d[i] != '\t' && (d[i] < 32 || d[i] > 126) { return i > 6 } }
+    true
+}
+fn lossless_ls(d: [u8]) -> bool {
+    let i: u64 = 2
+    while i + 4 <= d.len() && d[i] == 0xFF {
+        let m = d[i + 1]
+        if m == 0xF7 { return true }
+        if m == 0xDA || (m >= 0xC0 && m <= 0xC3) { return false }
+        i += if m == 0xFF { 1u64 } else { be16(d, i + 2).to_u64() + 2 }
+    }
+    false
+}
+
+/// ISO base media: still pictures, camera RAW and films share one container and differ by brand.
+fn iso(d: [u8], e: str) -> Kind {
+    let end = least(be32(d, 0).to_u64(), 512)
+    let heif = false
+    let i: u64 = 8
+    while i + 4 <= end && i + 4 <= d.len() {
+        if i != 12 {
+            if tag(d, i, "avif") || tag(d, i, "avis") { return .Avif }
+            if tag(d, i, "crx ") { return .Raw }
+            for b in ["heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs", "mif1", "msf1", "mif2", "miaf", "vvic", "j2ki", "jpeg", "avci"] {
+                if tag(d, i, b) { heif = true }
+            }
+        }
+        i += 4
+    }
+    if heif { return .Heif }
+    if tag(d, 8, "M4A") || tag(d, 8, "M4B") || tag(d, 8, "M4P") || tag(d, 8, "F4A") || tag(d, 8, "aax") { return .Audio }
+    movie(d, e)
+}
+/// A file whose track list is in reach and holds no picture track is audio.
+fn movie(d: [u8], e: str) -> Kind {
+    let picture = seek(d, 0, d.len(), "vide") is .Some(_)
+    let sound = seek(d, 0, d.len(), "soun") is .Some(_)
+    if !picture && (among(e, "m4a m4b m4p mka") || (sound && d.len() < 65536)) { return .Audio }
+    .Video
+}
+
+fn tiff_family(d: [u8], e: str) -> Kind {
+    if tag(d, 0, "IIII") || tag(d, 0, "MMMM") { return if among(e, "iiq cap eip") || tag(d, 4, "waR") || tag(d, 4, "Raw") { .Raw } else { .Unknown } }
+    if tag(d, 0, "IIRO") || tag(d, 0, "IIRS") || tag(d, 0, "MMOR") { return .Raw }
+    let big = d[0] == 'M' && d[1] == 'M'
+    if !big && !(d[0] == 'I' && d[1] == 'I') { return .Unknown }
+    let magic = u16of(d, 2, big)
+    if magic == 0x55 && !big { return .Raw }
+    if magic == 43 { return .Tiff }
+    if magic != 42 { return .Unknown }
+    if tag(d, 8, "CR\u{2}") || among(e, RAW_EXT) { return .Raw }
+    let at = u32of(d, 4, big).to_u64()
+    if raw_ifd(d, at, big, 0) { .Raw } else { .Tiff }
+}
+/// Colour filter data, a DNG version or a vendor compression marks sensor data.
+fn raw_ifd(d: [u8], at: u64, big: bool, deep: u32) -> bool {
+    let n = u16of(d, at, big).to_u64()
+    if n > 512 || at + 2 > d.len() { return false }
+    for i in 0..n {
+        let p = at + 2 + i * 12
+        if p + 12 > d.len() { return false }
+        let t = u16of(d, p, big)
+        let short = u16of(d, p + 8, big)
+        if t == 0xC612 { return true }
+        if t == 262 && (short == 32803 || short == 34892) { return true }
+        if t == 259 && (short == 34713 || short == 32767 || short == 65535 || short == 32769 || short == 32770) { return true }
+        if t == 330 && deep == 0 {
+            let count = u32of(d, p + 4, big).to_u64()
+            let v = u32of(d, p + 8, big).to_u64()
+            if count == 1 { if raw_ifd(d, v, big, 1) { return true } } else {
+                for k in 0..least(count, 8) { if raw_ifd(d, u32of(d, v + k * 4, big).to_u64(), big, 1) { return true } }
+            }
+        }
+    }
+    false
+}
+
+fn icon_dir(d: [u8]) -> bool {
+    let n = le16(d, 4)
+    if n == 0 || n > 1024 || d.len() < 22 { return false }
+    let size = le32(d, 14)
+    let off = le32(d, 18)
+    size >= 16 && off >= 6 + n * 16 - 16 && u8at(d, 9) <= 1
+}
+fn bmp_ok(d: [u8]) -> bool {
+    let h = le32(d, 14)
+    let off = le32(d, 10)
+    (h == 12 || h == 16 || h == 40 || h == 52 || h == 56 || h == 64 || h == 108 || h == 124) && (off == 0 || off >= 14 + h || off < d.len()) && dib_head(d, 14)
+}
+/// A bitmap header without the file header, as the clipboard stores it.
+fn dib_ok(d: [u8]) -> bool {
+    let h = le32(d, 0)
+    (h == 40 || h == 108 || h == 124) && le16(d, 12) == 1 && dib_head(d, 0) && le32(d, 16) <= 6
+}
+fn dib_head(d: [u8], at: u64) -> bool {
+    let h = le32(d, at)
+    let bits = if h == 12 { le16(d, at + 10) } else { le16(d, at + 14) }
+    let w = if h == 12 { le16(d, at + 4) } else { le32(d, at + 4) }
+    bits <= 64 && w != 0 && w < 0x0100_0000
+}
+fn xwd_ok(d: [u8]) -> bool {
+    let big = be32(d, 4) == 7
+    if !big && le32(d, 4) != 7 { return false }
+    let n = u32of(d, 0, big)
+    n >= 100 && n < 4096 && u32of(d, 8, big) <= 2 && u32of(d, 12, big) <= 32 && u32of(d, 44, big) <= 32 && u32of(d, 44, big) > 0
+}
+fn pcx_ok(d: [u8]) -> bool {
+    if d.len() < 128 || d[0] != 10 || d[1] > 5 || d[1] == 1 || d[2] > 1 { return false }
+    let bits = d[3]
+    let planes = d[65]
+    let ok = bits == 1 || bits == 2 || bits == 4 || bits == 8
+    ok && planes >= 1 && planes <= 4 && le16(d, 8) >= le16(d, 4) && le16(d, 10) >= le16(d, 6) && le16(d, 66) > 0
+}
+
+/// TGA has no magic, so the header has to make sense as a whole. Files with another name must
+/// also contain exactly as much data as the header promises.
+fn tga_ok(d: [u8], named: bool) -> bool {
+    if d.len() < 19 { return false }
+    let kind = d[2] & 7
+    if d[2] & 0xF4 != 0 || kind == 0 || d[1] > 1 { return false }
+    let bits = d[16].to_u64()
+    let w = le16(d, 12).to_u64()
+    let h = le16(d, 14).to_u64()
+    if w == 0 || h == 0 { return false }
+    let depth_ok = match kind { 1 => (bits == 8 || bits == 16) && d[1] == 1, 2 => bits == 15 || bits == 16 || bits == 24 || bits == 32, _ => bits == 8 || bits == 16 }
+    if !depth_ok { return false }
+    if d[1] == 1 {
+        let m = d[7]
+        if !(m == 15 || m == 16 || m == 24 || m == 32) || le16(d, 5) == 0 { return false }
+    }
+    if named { return true }
+    if d[17] & 0xC0 != 0 || d[17] & 15 > 8 { return false }
+    if d[1] == 0 && (le32(d, 3) != 0 || d[7] != 0) { return false }
+    let step = (bits + 7) / 8
+    let at = 18 + d[0].to_u64() + le16(d, 5).to_u64() * ((d[7].to_u64() + 7) / 8)
+    let whole = d.len() != 65536
+    if d[2] < 8 { return !whole || at + w * h * step <= d.len() }
+    let left = w * h
+    while left > 0 {
+        if at >= d.len() { return !whole }
+        let n = (d[at] & 127).to_u64() + 1
+        if n > left { return false }
+        at += 1 + (if d[at] >= 128 { step } else { n * step })
+        left -= n
+    }
+    at <= d.len() || !whole
+}
+
+/// An SVG document: markup whose first real element is `svg`.
+fn markup(d: [u8]) -> bool {
+    let i: u64 = if u8at(d, 0) == 0xEF && u8at(d, 1) == 0xBB { 3 } else { 0 }
+    if (u8at(d, 0) == 0xFF && u8at(d, 1) == 0xFE) || (u8at(d, 0) == 0xFE && u8at(d, 1) == 0xFF) {
+        let t = clip(d, 2, 8192)
+        let flat: Vec<u8> = []
+        for c in t { if c != 0 { flat.push(c) } }
+        return markup(flat)
+    }
+    while i < d.len() {
+        if gap(d[i]) {
+            i += 1
+            continue
+        }
+        if d[i] != '<' { return false }
+        if tag(d, i, "<!--") { i = seek(d, i, d.len(), "-->") ?? d.len() }
+        else if u8at(d, i + 1) == '?' { i = seek(d, i, d.len(), "?>") ?? d.len() }
+        else if tag(d, i, "<!") {
+            let quick = seek(d, i, d.len(), ">") ?? d.len()
+            i = if seek(d, i, quick, "[") is .Some(_) { seek(d, i, d.len(), "]>") ?? d.len() } else { quick }
+        } else {
+            let to = least(d.len(), i + 80)
+            while i < to && !gap(d[i]) && d[i] != '>' { i += 1 }
+            return i >= 4 && (tag(d, i - 4, "<svg") || tag(d, i - 4, ":svg"))
+        }
+        while i < d.len() && d[i] != '>' { i += 1 }
+        i += 1
+    }
+    false
+}
+
+fn media(d: [u8], e: str) -> Kind {
+    if be32(d, 0) == 0x1A45_DFA3 { return if among(e, "mka weba") { .Audio } else { .Video } }
+    for b in ["moov", "mdat", "wide", "skip", "pnot", "free"] { if tag(d, 4, b) && (be32(d, 0) >= 8 || be32(d, 0) == 1) { return movie(d, e) } }
+    let start = be32(d, 0)
+    if start == 0x1BA || start == 0x1B3 || start == 0x1B0 || start == 0x1B5 { return .Video }
+    if tag(d, 0, "FLV") && d[3] == 1 { return .Video }
+    if be32(d, 0) == 0x3026_B275 && be32(d, 4) == 0x8E66_CF11 {
+        // Object id of a video stream inside the ASF header.
+        let video: [u8; 8] = [0xC0, 0xEF, 0x19, 0xBC, 0x4D, 0x5B, 0xCF, 0x11]
+        let at = std.bytes.find(d, 0, d.len(), video)
+        return if at < d.len() { .Video } else { .Audio }
+    }
+    if tag(d, 0, "OggS") { return if tag(d, 29, "theora") || tag(d, 29, "video") || tag(d, 28, "BBCD") { .Video } else { .Audio } }
+    if tag(d, 0, "ID3") || tag(d, 0, "fLaC") || tag(d, 0, "#!AMR") || tag(d, 0, "caff") || tag(d, 0, ".snd") || tag(d, 0, "MAC ") || tag(d, 0, "wvpk") || tag(d, 0, "TTA1") || tag(d, 0, "MThd") { return .Audio }
+    if tag(d, 0, "DSD ") || tag(d, 0, "FRM8") || (d[0] == 0x0B && d[1] == 0x77 && among(e, "ac3 eac3 ec3")) { return .Audio }
+    if sync(d, 0, 188) || sync(d, 4, 192) { return .Video }
+    if frames(d) { return .Audio }
+    // Films cut out of a stream start anywhere; only the name tells.
+    if among(e, "mpg mpeg ts m2ts mts vob") && !printable(d) { return .Video }
+    if among(e, "mp3 aac") && !printable(d) { return .Audio }
+    .Unknown
+}
+fn sync(d: [u8], at: u64, step: u64) -> bool {
+    let n: u64 = 0
+    while at + n * step < d.len() && n < 8 {
+        if d[at + n * step] != 0x47 { return false }
+        n += 1
+    }
+    n >= 4
+}
+/// Three chained MPEG audio or ADTS frames.
+fn frames(d: [u8]) -> bool {
+    let i: u64 = 0
+    for k in 0..3u64 {
+        let n = frame_size(d, i)
+        if n == 0 { return k > 0 && i >= d.len() }
+        i += n
+    }
+    true
+}
+fn frame_size(d: [u8], i: u64) -> u64 {
+    let v = be32(d, i)
+    if v >> 21 != 0x7FF { return 0 }
+    let layer = (v >> 17) & 3
+    if layer == 0 {
+        if (v >> 20) & 1 != 1 || (v >> 10) & 15 > 12 { return 0 }
+        return (((v & 3) << 11) | (u8at(d, i + 4) << 3) | (u8at(d, i + 5) >> 5)).to_u64()
+    }
+    let ver = (v >> 19) & 3
+    let rate = (v >> 12) & 15
+    let hz = (v >> 10) & 3
+    if ver == 1 || rate == 0 || rate == 15 || hz == 3 { return 0 }
+    let v1l1: [u32; 15] = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448]
+    let v1l2: [u32; 15] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384]
+    let v1l3: [u32; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+    let v2l1: [u32; 15] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256]
+    let v2l3: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+    let r = rate.to_u64()
+    let one = ver == 3
+    let kb = if one { if layer == 3 { v1l1[r] } else if layer == 2 { v1l2[r] } else { v1l3[r] } } else if layer == 3 { v2l1[r] } else { v2l3[r] }
+    let base: [u32; 3] = [44100, 48000, 32000]
+    let f = base[hz.to_u64()] / (if one { 1 } else if ver == 2 { 2 } else { 4 })
+    let pad = (v >> 9) & 1
+    if layer == 3 { return ((12000 * kb / f + pad) * 4).to_u64() }
+    ((if layer == 1 && !one { 72000u32 } else { 144000u32 }) * kb / f + pad).to_u64()
+}
+test "markup is an svg only when its first element is" {
+    assert markup(b"<?xml version='1.0'?><!-- a > b --><!DOCTYPE svg [<!ENTITY a \"<b>\">]><svg xmlns=\"a\"/>")
+    assert markup(b"<svg:svg>")
+    assert !markup(b"<html><svg></html>")
+}

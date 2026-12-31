@@ -1,0 +1,124 @@
+namespace kova.media
+
+fn codec_title(id: u32) -> str needs { kova.sys.Raw, Ff } {
+    let n = kova.sys.cstr_at(Ff.codec_name(id), 64)
+    match n {
+        "h264" => "H.264 (AVC)"
+        "hevc" => "H.265 (HEVC)"
+        "av1" | "libdav1d" => "AV1"
+        "mpeg1video" => "MPEG-1"
+        "mpeg2video" => "MPEG-2"
+        "mpeg4" => "MPEG-4 Part 2"
+        "wmv3" => "WMV 9"
+        "wmav2" => "WMA"
+        "wmapro" => "WMA Pro"
+        "wmalossless" => "WMA Lossless"
+        "opus" => "Opus"
+        "vorbis" => "Vorbis"
+        _ => if std.text.starts_with(n, "pcm_") { "PCM (${std.text.replace(n[4..].clone(), "_", " ")})" } else { std.text.upper(n) }
+    }
+}
+fn container_title(name: str) -> str {
+    match name {
+        "mov,mp4,m4a,3gp,3g2,mj2" => "MP4/QuickTime"
+        "matroska,webm" => "Matroska/WebM"
+        "asf" => "Windows Media (ASF)"
+        "mpeg" => "MPEG-Programmstrom"
+        "mpegts" => "MPEG-Transportstrom"
+        "wav" => "WAVE"
+        "ogg" => "Ogg"
+        _ => std.text.upper(name)
+    }
+}
+/// German decimals without useless zeros.
+fn number(v: f64, digits: u64) -> str {
+    let s = std.text.fmt_f64_fixed(v, digits)
+    let n = s.len()
+    if digits > 0 {
+        while s[n - 1..n] == "0" { n -= 1 }
+        if s[n - 1..n] == "." { n -= 1 }
+    }
+    std.text.replace(s[..n].clone(), ".", ",")
+}
+fn channels_title(n: i32) -> str {
+    match n { 1 => "1 (Mono)", 2 => "2 (Stereo)", 6 => "6 (5.1)", 8 => "8 (7.1)", _ => "$n" }
+}
+fn decoder_title(hw: bool) -> str { if hw { "Hardware (D3D11VA)" } else { "Software" } }
+fn put(mut v: Vec<(str, str)>, k: str, x: str) { if x.len() > 0 { v.push((k.clone(), x.clone())) } }
+
+fn Source.facts(s: Source) -> Vec<(str, str)> needs { kova.sys.Raw, Ff } {
+    let v: Vec<(str, str)> = []
+    put(mut v, "Container", container_title(kova.sys.cstr_at(kova.sys.rd64(kova.sys.rd64(s.fmt, F_INPUT), 0), 100)))
+    if s.v.index >= 0 {
+        let p = s.par(s.v.index)
+        put(mut v, "Videocodec", codec_title(kova.sys.rd32(p, P_ID)))
+        put(mut v, "Auflösung", "${kova.sys.rdi32(p, P_W)} x ${kova.sys.rdi32(p, P_H)}")
+        put(mut v, "Bildrate", "${number(s.fps, 3)} Bilder/s")
+        put(mut v, "HDR", match kova.sys.rdi32(p, P_TRC) { 16 => "PQ (HDR10), für SDR umgerechnet", 18 => "HLG, für SDR umgerechnet", _ => "" })
+        put(mut v, "Decoder", decoder_title(s.hw))
+    }
+    if s.a.index >= 0 {
+        let p = s.par(s.a.index)
+        put(mut v, "Audiocodec", codec_title(kova.sys.rd32(p, P_ID)))
+        put(mut v, "Abtastrate", "${number(kova.sys.rdi32(p, P_HZ).to_f64() / 1000.0, 3)} kHz")
+        put(mut v, "Kanäle", channels_title(kova.sys.rdi32(p, P_CHANNELS)))
+    }
+    let rate = kova.sys.rdi64(s.fmt, F_BITRATE)
+    if rate > 0 { put(mut v, "Bitrate", if rate >= 10_000_000 { "${number(rate.to_f64() / 1_000_000.0, 1)} Mbit/s" } else { "${rate / 1000} kbit/s" }) }
+    let tags = kova.sys.rd64(s.fmt, F_META)
+    put(mut v, "Genre", meta(tags, b"genre\0"))
+    put(mut v, "Titelnummer", meta(tags, b"track\0"))
+    put(mut v, "Jahr", meta(tags, b"date\0"))
+    v
+}
+/// A tag of the file, or of its sound stream where Ogg keeps them.
+fn Source.tag(s: Source, k: [u8]) -> str needs { kova.sys.Raw, Ff } {
+    let t = meta(kova.sys.rd64(s.fmt, F_META), k)
+    if t.len() > 0 || s.a.index < 0 { t } else { meta(kova.sys.rd64(s.stream(s.a.index), S_META), k) }
+}
+
+/// Display size after rotation and sample aspect ratio, and what the converter must know about colour.
+fn Source.look(mut s: Source) -> (u32, u32) needs { std.Unsafe } {
+    let p = s.par(s.v.index)
+    let w = kova.sys.rdi32(p, P_W).to_u32()
+    let h = kova.sys.rdi32(p, P_H).to_u32()
+    let sar = ratio(p, P_SAR)
+    if sar > 0.0625 && sar < 16.0 { w = at_least_one(w, sar) }
+    let side = kova.sys.rd64(p, P_SIDE)
+    let light: f64 = 0.0
+    for i in 0..kova.sys.rd32(p, P_SIDE_N).to_u64() {
+        let e = side + i * 24
+        let at = kova.sys.rd64(e, 0)
+        let n = kova.sys.rd64(e, 8)
+        match kova.sys.rd32(e, 16) {
+            5 => if n >= 36 { s.screen.orient = orientation(at) }
+            20 => if n >= 88 && kova.sys.rd32(at, 84) != 0 && light == 0.0 { light = ratio(at, 72) }
+            22 => if n >= 8 && kova.sys.rd32(at, 0) > 0 { light = kova.sys.rd32(at, 0).to_f64() }
+            _ => {}
+        }
+    }
+    if light >= 250.0 && light <= 10000.0 { s.screen.peak = light }
+    if s.screen.orient >= 5 { (h, w) } else { (w, h) }
+}
+/// Decodes the attached cover of a sound file into slot 0 and returns its size.
+fn Source.cover(mut s: Source, max_w: u32, max_h: u32) -> Option<(u32, u32)> needs { kova.sys.Raw, Ff, Os, Calls, Tone, kova.image.Kern, std.tasks.Tasks } {
+    for i in 0..kova.sys.rd32(s.fmt, F_STREAMS_N) {
+        let st = s.stream(i.to_i32())
+        if kova.sys.rd32(st, S_DISPOSITION) & 1024 != 0 && kova.sys.rd32(st, S_PICTURE + K_SIZE) > 0 {
+            let c = open_codec(kova.sys.rd64(st, S_PAR), 1, 0) catch { _ => return .None }
+            let f = Ff.frame()
+            let _ = Ff.send(c, st + S_PICTURE)
+            let _ = Ff.send(c, 0)
+            let ok = Ff.receive(c, f) >= 0
+            let w = kova.sys.rd32(f, R_W)
+            let h = kova.sys.rd32(f, R_H)
+            if ok {
+                ok = (try s.screen.allocate(w, h, max_w, max_h, true)) is .Ok(_) && s.screen.convert(f, 0)
+            }
+            Ff.frame_free(mut f)
+            Ff.free_codec(mut c)
+            return if ok { .Some((w, h)) } else { .None }
+        }
+    }
+    .None
+}

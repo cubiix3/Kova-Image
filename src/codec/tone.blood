@@ -1,0 +1,116 @@
+namespace kova.codec
+
+/// Whole buffer conversions of finished rows. Safe on several threads at once.
+pub shareable extern service Tone {
+    fn lab(p: u64, n: u64) = "kv_lab"
+    fn matrix(p: u64, n: u64, m: [f32]) = "kv_matrix"
+    fn range(p: u64, n: u64, mut lo: f32, mut hi: f32) = "kv_range"
+    fn scale(p: u64, n: u64, add: f32, mul: f32) = "kv_scale"
+    fn spread(p: u64, n: u64) = "kv_spread"
+    fn solid(p: u64, n: u64) = "kv_solid_f32"
+    fn straight(p: u64, n: u64) = "kv_straight"
+}
+
+/// Splits `rows` rows of `row` bytes over the threads.
+pub fn each_band(rows: u64, row: u64, threads: u64) -> (u64, u64) {
+    let n = if rows * row < 1_048_576 { 1u64 } else { least(threads * 2, rows) }
+    (n, (rows + n - 1) / n)
+}
+
+/// `Rgba16` holding L (0 to 65535), a and b (0 at 32768, 256 steps each) becomes sRGB.
+pub fn lab_to_srgb(p: Picture, threads: u64) needs { Tone, std.tasks.Tasks } {
+    let at = p.buf
+    let st = p.stride
+    let h = p.h.to_u64()
+    let (n, step) = each_band(h, st, threads)
+    std.tasks.for_n_unordered(n, threads) { i =>
+        let a = least(i * step, h)
+        let b = least(a + step, h)
+        if a < b { Tone.lab(at + a * st, (b - a) * st / 2) }
+    }
+}
+@c_fn("kv_lab") @overflow(wrap)
+fn lab(mut p: [u16]) {
+    let n = p.len() / 4
+    // D50 white, adapted to D65 with Bradford, to linear sRGB.
+    let m: [f32; 9] = [3.1338561, - 1.6168667, - 0.4906146, - 0.9787684, 1.9161415, 0.0334540, 0.0719453, - 0.2289914, 1.4052427]
+    let white: [f32; 3] = [0.96422, 1.0, 0.82521]
+    let lut: Vec<u16> = []
+    for i in 0..16385u64 { lut.push((kova.image.srgb(i.to_f32() / 16384.0) * 65535.0 + 0.5).to_u16()) }
+    for i in 0..n {
+        let k = i * 4
+        let fy = (p[k].to_f32() * (100.0 / 65535.0) + 16.0) / 116.0
+        let t: [f32; 3] = [fy + (p[k + 1].to_f32() / 256.0 - 128.0) / 500.0, fy, fy - (p[k + 2].to_f32() / 256.0 - 128.0) / 200.0]
+        for c in 0..3u64 { t[c] = white[c] * (if t[c] > 0.20689655 { t[c] * t[c] * t[c] } else { (t[c] - 0.13793103) * 0.12841855 }) }
+        for c in 0..3u64 {
+            let v = m[c * 3] * t[0] + m[c * 3 + 1] * t[1] + m[c * 3 + 2] * t[2]
+            p[k + c] = if v < 0.01 { (kova.image.srgb(if v > 0.0 { v } else { 0.0 }) * 65535.0 + 0.5).to_u16() } else { lut[least((v * 16384.0 + 0.5).to_u64(), 16384)] }
+        }
+    }
+}
+
+/// Multiplies linear pixels with a 3 by 3 matrix, row by row.
+pub fn recolour(p: Picture, m: [f32]) needs { Tone } { Tone.matrix(p.buf, p.stride * p.h.to_u64() / 4, m) }
+@c_fn("kv_matrix")
+fn matrix(mut p: [f32], m: [f32]) {
+    if m.len() < 9 { return }
+    for i in 0..p.len() / 4 {
+        let k = i * 4
+        let (r, g, b) = (p[k], p[k + 1], p[k + 2])
+        for c in 0..3u64 { p[k + c] = m[c * 3] * r + m[c * 3 + 1] * g + m[c * 3 + 2] * b }
+    }
+}
+
+/// Grey floating point data in units of its own is stretched from its smallest to its largest value.
+pub fn stretch(mut p: Picture, grey: bool) needs { Tone } {
+    let n = p.stride * p.h.to_u64() / 4
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    Tone.range(p.buf, n, mut lo, mut hi)
+    if grey && hi > lo && (hi > 16.0 || lo < - 0.5) {
+        Tone.scale(p.buf, n, - lo, 1.0 / (hi - lo))
+        p.note("Der Wertebereich $lo bis $hi wird auf Schwarz bis Weiß abgebildet")
+    }
+}
+/// Range of the first channel. Values that are not numbers become 0, infinite ones very bright.
+@c_fn("kv_range")
+fn range(mut p: [f32], mut lo: f32, mut hi: f32) {
+    let a = std.f32.INFINITY
+    let b = std.f32.NEG_INFINITY
+    for i in 0..p.len() {
+        let v = p[i]
+        if v.is_nan() {
+            p[i] = 0.0
+            continue
+        }
+        if v > 1.0e12 { p[i] = 1.0e12 }
+        if i % 4 == 0 && v.is_finite() {
+            if v < a { a = v }
+            if v > b { b = v }
+        }
+    }
+    lo = a
+    hi = b
+}
+@c_fn("kv_scale")
+fn scale(mut p: [f32], add: f32, mul: f32) {
+    for i in 0..p.len() { if i % 4 != 3 { p[i] = (p[i] + add) * mul } }
+}
+/// Grey: the first channel fills the other two.
+@c_fn("kv_spread")
+fn spread(mut p: [f32]) {
+    for i in 0..p.len() / 4 {
+        p[i * 4 + 1] = p[i * 4]
+        p[i * 4 + 2] = p[i * 4]
+    }
+}
+@c_fn("kv_solid_f32")
+fn solid_f32(mut p: [f32]) { for i in 0..p.len() / 4 { p[i * 4 + 3] = 1.0 } }
+/// Colour that was multiplied with alpha gets its own strength back.
+@c_fn("kv_straight")
+fn straight(mut p: [f32]) {
+    for i in 0..p.len() / 4 {
+        let a = p[i * 4 + 3]
+        if a > 0.0 && a < 1.0 { for c in 0..3u64 { p[i * 4 + c] = p[i * 4 + c] / a } }
+    }
+}

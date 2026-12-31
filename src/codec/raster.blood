@@ -1,0 +1,389 @@
+namespace kova.codec
+
+/// The next word of a PNM header. `#` starts a comment up to the end of the line.
+fn pnm_word(d: [u8], mut i: u64) -> str {
+    while i < d.len() && (gap(d[i]) || d[i] == '#') {
+        if d[i] == '#' { while i < d.len() && d[i] != '\n' && d[i] != '\r' { i += 1 } } else { i += 1 }
+    }
+    let from = i
+    while i < d.len() && !gap(d[i]) && d[i] != '#' && i - from < 64 { i += 1 }
+    std.text.from_utf8_lossy(d[from..i])
+}
+fn whole(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+fn real(s: str) -> f64 { std.num.parse_f64(s.replace("D", "E")) ?? 0.0 }
+fn sized(w: u64, h: u64, want: Want) -> (u32, u32) fails { DecodeError } {
+    if w == 0 || h == 0 { fail bad("Der Dateikopf nennt keine Bildgröße") }
+    if w > 0x7FFF_FFFF || h > 0x7FFF_FFFF || pyramid_bytes(w.to_u32(), h.to_u32()) > want.budget { fail DecodeError { kind: .Limit, what: "Das Bild mit $w x $h Bildpunkten ist zu groß" } }
+    (w.to_u32(), h.to_u32())
+}
+fn short_data(have: u64, need: u64, mut p: Picture) {
+    if have < need { p.note("Die Bilddaten sind unvollständig: $have von $need Byte sind vorhanden") }
+}
+
+pub fn pnm(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "Kova PNM"
+    let kind = d[1] - '0'
+    let i: u64 = 2
+    let (w, h, n, max) = (0u64, 0u64, 0u64, 1u64)
+    if kind == 7 {
+        loop {
+            let key = pnm_word(d, mut i)
+            if key.eq("ENDHDR") || key.len() == 0 { break }
+            if key.eq("TUPLTYPE") {
+                while i < d.len() && d[i] != '\n' { i += 1 }
+                continue
+            }
+            let v = whole(pnm_word(d, mut i))
+            if key.eq("WIDTH") { w = v } else if key.eq("HEIGHT") { h = v } else if key.eq("DEPTH") { n = v } else if key.eq("MAXVAL") { max = v }
+        }
+    } else {
+        w = whole(pnm_word(d, mut i))
+        h = whole(pnm_word(d, mut i))
+        n = if kind == 3 || kind == 6 { 3 } else { 1 }
+        if kind != 1 && kind != 4 { max = whole(pnm_word(d, mut i)) }
+    }
+    i += 1
+    let (w, h) = sized(w, h, want)?
+    if n == 0 || n > 4 { fail variant("PAM mit $n Kanälen") }
+    if max == 0 || max > 65535 { fail bad("PNM mit ungültigem Höchstwert $max") }
+    let text = kind < 4
+    let names: [str; 8] = ["", "PBM", "PGM", "PPM", "PBM", "PGM", "PPM", "PAM"]
+    p.format = names[kind.to_u64()].clone()
+    let wide = max > 255
+    p.depth = if wide { 16 } else if max == 1 { 1 } else { 8 }
+    p.variant = "${if n > 2 { "RGB" } else { "Graustufen" }}${if n % 2 == 0 { " mit Alpha" } else { "" }}, Höchstwert $max, ${if text { "Text" } else { "binär" }}"
+    p.may_alpha = n % 2 == 0
+    let bw: Vec<u32> = [0xFFFF_FFFF, 0xFF00_0000]
+    let body = clip(d, i, d.len())
+    if kind == 4 {
+        let row = (w.to_u64() + 7) / 8
+        short_data(body.len(), row * h.to_u64(), mut p)
+        let _ = p.alloc(w, h, .Bgra8, want)?
+        p.fill(body, bw, Rows { op: .Index, w, h, st: row, bits: 1 }, want)
+        return
+    }
+    let raw: Raw = if wide { .Rgba16 } else { .Bgra8 }
+    let out: u32 = if wide { 8 } else { 4 }
+    let r = plain(w, h, n.to_u32(), if wide { .U16 } else { .U8 }, !text, max.to_f32(), out)
+    let need = r.st * h.to_u64()
+    if !text {
+        short_data(body.len(), need, mut p)
+        let _ = p.alloc(w, h, raw, want)?
+        if max == 255 && n > 2 { r = Rows { op: .Bytes, a: [0, 1, 2, r.a[3]], ..r } }
+        p.fill(body, [], r, want)
+        return
+    }
+    // Every number takes a digit, so the file bounds how many there can be.
+    let v: Vec<u8> = []
+    let goal = w.to_u64() * h.to_u64() * n
+    let count: u64 = 0
+    let at = i - 1
+    while at < d.len() && count < goal {
+        let c = d[at]
+        if c == '#' {
+            while at < d.len() && d[at] != '\n' { at += 1 }
+            continue
+        }
+        if c < '0' || c > '9' {
+            at += 1
+            continue
+        }
+        let x: u32 = 0
+        if kind == 1 {
+            x = if c == '1' { 0 } else { 1 }
+            at += 1
+        } else {
+            while at < d.len() && d[at] >= '0' && d[at] <= '9' {
+                x = min32(x * 10 + (d[at] - '0').to_u32(), 65535)
+                at += 1
+            }
+        }
+        v.push((x & 255).to_u8())
+        if wide { v.push((x >> 8).to_u8()) }
+        count += 1
+    }
+    if count < goal { p.note("Die Bilddaten sind unvollständig: $count von $goal Werten sind vorhanden") }
+    let _ = p.alloc(w, h, raw, want)?
+    p.fill(v, [], r, want)
+}
+
+/// PFM and its 16 bit sibling PHM: linear light, rows from bottom to top.
+pub fn pfm(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Px, Tone, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "Kova PFM"
+    let half = d[1] == 'H' || d[1] == 'h'
+    let grey = d[1] == 'f' || d[1] == 'h'
+    p.format = if half { "PHM" } else { "PFM" }
+    let i: u64 = 2
+    let w = whole(pnm_word(d, mut i))
+    let h = whole(pnm_word(d, mut i))
+    let scale = real(pnm_word(d, mut i))
+    let (w, h) = sized(w, h, want)?
+    let body = clip(d, i + 1, d.len())
+    let r = plain(w, h, if grey { 1 } else { 3 }, if half { .F16 } else { .F32 }, scale > 0.0, 1.0, 16)
+    r.flip = 1
+    short_data(body.len(), r.st * h.to_u64(), mut p)
+    p.depth = if half { 16 } else { 32 }
+    p.space = "linear"
+    p.variant = "${if grey { "Graustufen" } else { "RGB" }}, ${p.depth} Bit Gleitkomma"
+    let _ = p.alloc(w, h, .LinearF32, want)?
+    p.fill(body, [], r, want)
+    stretch(mut p, grey)
+}
+
+pub fn farbfeld(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "Kova Farbfeld"
+    p.format = "Farbfeld"
+    p.variant = "RGBA 16 Bit"
+    p.depth = 16
+    p.may_alpha = true
+    let (w, h) = sized(be32(d, 8).to_u64(), be32(d, 12).to_u64(), want)?
+    let body = clip(d, 16, d.len())
+    short_data(body.len(), w.to_u64() * h.to_u64() * 8, mut p)
+    let _ = p.alloc(w, h, .Rgba16, want)?
+    p.fill(body, [], plain(w, h, 4, .U16, true, 65535.0, 8), want)
+}
+
+/// Kodak Cineon: printing density in 10 bits, three channels per word.
+pub fn cineon(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw } fails { DecodeError } {
+    p.decoder = "Kova Cineon"
+    p.format = "Cineon"
+    p.variant = "RGB 10 Bit, logarithmisch"
+    p.depth = 10
+    let big = be32(d, 0) == 0x802A_5FD7
+    let (w, h) = sized(u32of(d, 200, big).to_u64(), u32of(d, 204, big).to_u64(), want)?
+    if d.len() < 1024 || u8at(d, 193) != 3 || u8at(d, 198) != 10 { fail variant("Cineon mit ${u8at(d, 193)} Kanälen zu ${u8at(d, 198)} Bit") }
+    let from = u32of(d, 4, big).to_u64()
+    let count = w.to_u64() * h.to_u64()
+    short_data(clip(d, from, d.len()).len(), count * 4, mut p)
+    // Code 685 is white, 95 is black and one step is 0.002 density on film with gamma 0.6.
+    let lut: Vec<f32> = []
+    let black = 10.0f32.pow((95.0 - 685.0) * 0.002 / 0.6)
+    for v in 0..1024u32 {
+        let x = (10.0f32.pow((v.to_f32() - 685.0) * 0.002 / 0.6) - black) / (1.0 - black)
+        lut.push(if x > 0.0 { x } else { 0.0 })
+    }
+    let at = p.alloc(w, h, .LinearF32, want)?
+    for i in 0..least(count, (d.len() - least(from, d.len())) / 4) {
+        let v = u32of(d, from + i * 4, big)
+        for c in 0..3u64 { kova.sys.wrf32(at, i * 16 + c * 4, lut[((v >> (22 - c.to_u32() * 10)) & 1023).to_u64()]) }
+        kova.sys.wrf32(at, i * 16 + 12, 1.0)
+    }
+    p.space = "linear, aus Filmdichte berechnet"
+    let turn: [u32; 8] = [1, 4, 2, 3, 5, 8, 6, 7]
+    p.orient = turn[(u8at(d, 192) & 7).to_u64()]
+}
+
+pub fn radiance(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Tone } fails { DecodeError } {
+    p.decoder = "Kova RGBE"
+    p.format = "Radiance HDR"
+    p.depth = 32
+    p.space = "linear"
+    let i: u64 = 0
+    let xyz = false
+    let own: Vec<f32> = []
+    let size: Vec<str> = []
+    while i < d.len() && i < 65536 {
+        let from = i
+        while i < d.len() && d[i] != '\n' { i += 1 }
+        let line = std.text.from_utf8_lossy(clip(d, from, i - from)).trim()
+        i += 1
+        if line.starts_with("FORMAT=") { xyz = std.text.contains(line, "xyze") }
+        if line.starts_with("PRIMARIES=") { for q in line[10..].split_whitespace() { own.push(real(q).to_f32()) } }
+        if (line.starts_with("-") || line.starts_with("+")) && line.len() > 2 {
+            for q in line.split_whitespace() { size.push(q.clone()) }
+            break
+        }
+    }
+    if size.len() != 4 { fail bad("Der HDR-Kopf nennt keine Bildgröße") }
+    // The first axis counts rows. `orient` turns the other seven orders upright.
+    let (n, w) = sized(whole(size[1]), whole(size[3]), want)?
+    let axes = "${size[0]}${size[2]}"
+    p.orient = if axes.eq("-Y+X") { 1 } else if axes.eq("-Y-X") { 2 } else if axes.eq("+Y-X") { 3 } else if axes.eq("+Y+X") { 4 } else if axes.eq("+X-Y") { 5 } else if axes.eq("-X-Y") { 6 } else if axes.eq("-X+Y") { 7 } else if axes.eq("+X+Y") { 8 } else { 0 }
+    if p.orient == 0 { fail bad("Der HDR-Kopf nennt keine gültige Zeilenfolge") }
+    p.variant = "${if xyz { "XYZE" } else { "RGBE" }}, 32 Bit"
+    let at = p.alloc(w, n, .LinearF32, want)?
+    let power: Vec<f32> = [0.0]
+    for e in 1..256i32 { power.push(2.0f32.pow((e - 136).to_f32())) }
+    let line = kova.sys.zeros(w.to_u64() * 4)
+    for y in 0..n.to_u64() {
+        let done = rgbe_row(d, mut i, mut line, w.to_u64())
+        let o = at + y * p.stride
+        for x in 0..w.to_u64() {
+            let k = power[line[x * 4 + 3].to_u64()]
+            for c in 0..3u64 { kova.sys.wrf32(o, x * 16 + c * 4, line[x * 4 + c].to_f32() * k) }
+            kova.sys.wrf32(o, x * 16 + 12, 1.0)
+        }
+        if !done {
+            p.note("Die Bilddaten enden in Zeile ${y + 1} von $n")
+            break
+        }
+    }
+    if xyz { recolour(p, [3.2404542, - 1.5371385, - 0.4985314, - 0.969266, 1.8760108, 0.041556, 0.0556434, - 0.2040259, 1.0572252]) } else if own.len() == 8 && !same_primaries(own) {
+        recolour(p, matrix_to_709(own))
+        p.space = "linear, eigene Primärfarben"
+    }
+}
+/// One scanline in either run length coding or none. False when the data ends.
+fn rgbe_row(d: [u8], mut i: u64, mut o: [u8], w: u64) -> bool {
+    if w >= 8 && w < 32768 && u8at(d, i) == 2 && u8at(d, i + 1) == 2 && be16(d, i + 2).to_u64() == w {
+        i += 4
+        for c in 0..4u64 {
+            let x: u64 = 0
+            while x < w {
+                if i + 1 >= d.len() { return false }
+                let n = d[i].to_u64()
+                i += 1
+                if n > 128 {
+                    for _ in 0..least(n - 128, w - x) {
+                        o[x * 4 + c] = d[i]
+                        x += 1
+                    }
+                    i += 1
+                } else {
+                    if n == 0 { return false }
+                    for _ in 0..least(n, w - x) {
+                        if i >= d.len() { return false }
+                        o[x * 4 + c] = d[i]
+                        i += 1
+                        x += 1
+                    }
+                }
+            }
+        }
+        return true
+    }
+    let x: u64 = 0
+    let shift: u32 = 0
+    while x < w {
+        if i + 4 > d.len() { return false }
+        if d[i] == 1 && d[i + 1] == 1 && d[i + 2] == 1 && x > 0 {
+            let n = if shift < 32 { d[i + 3].to_u64() << shift } else { 0 }
+            for _ in 0..least(n, w - x) {
+                for c in 0..4u64 { o[x * 4 + c] = o[x * 4 - 4 + c] }
+                x += 1
+            }
+            shift += 8
+        } else {
+            for c in 0..4u64 { o[x * 4 + c] = d[i + c] }
+            x += 1
+            shift = 0
+        }
+        i += 4
+    }
+    true
+}
+
+struct FitsPart { at: u64, w: u64, h: u64, planes: u64, bits: i64, zero: f64, scale: f64, colour: bool }
+
+/// Reads header cards up to END. Returns where the data starts.
+fn fits_head(d: [u8], from: u64, mut q: FitsPart, mut bytes: u64, mut image: bool) -> u64 {
+    let i = from
+    let axes: Vec<u64> = []
+    let extra: u64 = 0
+    let groups: u64 = 1
+    let table = false
+    while i + 80 <= d.len() {
+        let key = std.text.from_utf8_lossy(d[i..i + 8]).trim()
+        let text = std.text.from_utf8_lossy(d[i + 10..i + 80])
+        i += 80
+        if key.eq("END") { break }
+        let v = text[0..std.text.find(text, "/") ?? text.len()].trim()
+        if key.eq("BITPIX") { q.bits = std.num.parse_i64(v) ?? 0 }
+        else if key.eq("BZERO") { q.zero = real(v) }
+        else if key.eq("BSCALE") { q.scale = real(v) }
+        else if key.eq("PCOUNT") { extra = whole(v) }
+        else if key.eq("GCOUNT") { groups = most(whole(v), 1) }
+        else if key.eq("XTENSION") { table = !std.text.contains(v, "IMAGE") }
+        else if key.eq("CTYPE3") { q.colour = std.text.contains(v, "RGB") }
+        else if key.starts_with("NAXIS") && key.len() > 5 && axes.len() < 999 { axes.push(whole(v)) }
+    }
+    let count: u64 = if axes.len() == 0 { 0 } else { 1 }
+    for a in axes { count = count.saturating_mul(a) }
+    bytes = count.saturating_add(extra).saturating_mul(groups).saturating_mul(q.bits.abs().to_u64() / 8)
+    image = !table && axes.len() >= 1 && count > 0
+    if image {
+        q.w = axes[0]
+        q.h = if axes.len() > 1 { axes[1] } else { 1 }
+        q.planes = if q.w * q.h == 0 { 0 } else { count / q.w / q.h }
+    }
+    from + (i - from + 2879) / 2880 * 2880
+}
+
+pub fn fits(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "Kova FITS"
+    p.format = "FITS"
+    p.page_word = "Ebene"
+    let found: Option<FitsPart> = .None
+    let page: u64 = 0
+    let total: u64 = 0
+    let at: u64 = 0
+    let tables: u64 = 0
+    while at + 2880 <= d.len() && (tag(d, at, "SIMPLE") || tag(d, at, "XTENSION")) {
+        let q = FitsPart { at: 0, w: 0, h: 0, planes: 0, bits: 0, zero: 0.0, scale: 1.0, colour: false }
+        let bytes: u64 = 0
+        let image = false
+        q.at = fits_head(d, at, mut q, mut bytes, mut image)
+        if q.at <= at { break }
+        at = q.at.saturating_add(bytes.saturating_add(2879) / 2880 * 2880)
+        if !image {
+            if bytes > 0 { tables += 1 }
+            continue
+        }
+        let n = if q.colour && q.planes == 3 { 1u64 } else { q.planes }
+        if found is .None || (want.page.to_u64() >= total && want.page.to_u64() < total + n) {
+            page = if want.page.to_u64() >= total { least(want.page.to_u64() - total, n - 1) } else { 0 }
+            found = .Some(q)
+        }
+        total = total.saturating_add(n)
+    }
+    let .Some(q) = found else { fail if tables > 0 { variant("FITS enthält nur Tabellen oder kachelkomprimierte Bilder") } else { bad("FITS ohne Bilddaten") } }
+    let kind: Num = match q.bits { 8 => .U8, 16 => .S16, 32 => .S32, 64 => .S64, - 32 => .F32, - 64 => .F64, _ => fail bad("FITS mit BITPIX ${q.bits}") }
+    let (w, h) = sized(q.w, q.h, want)?
+    p.pages = least(total, 1_000_000).to_u32()
+    p.depth = q.bits.abs().to_u32()
+    let n: u64 = if q.colour && q.planes == 3 { 3 } else { 1 }
+    p.variant = "${p.depth} Bit ${if q.bits < 0 { "Gleitkomma" } else { "Ganzzahl" }}${if n == 3 { ", RGB" } else { "" }}"
+    let plane = q.w * q.h * kind.size()
+    let body = clip(d, q.at.saturating_add(page.saturating_mul(plane)), plane * n)
+    if body.len() == 0 { fail bad("FITS: Die Bilddaten fehlen") }
+    short_data(body.len(), plane * n, mut p)
+    // Measured values have no black and white of their own, so a quarter percent at each end is cut.
+    let lo: f64 = 0.0
+    let hi: f64 = 255.0
+    if q.bits != 8 {
+        let have = body.len() / kind.size()
+        let step = most(have / 200_000, 1)
+        let v: Vec<f32> = []
+        for _ in 0..have / step { v.push(0.0) }
+        Px.flat(body, mut v, kind_number(kind), 1, step * kind.size())
+        let good: Vec<f32> = []
+        for x in v { if x.is_finite() { good.push(x) } }
+        good.sort_by { a, b => a.cmp(b) }
+        if good.len() > 0 {
+            lo = good[good.len() / 400].to_f64()
+            hi = good[good.len() - 1 - good.len() / 400].to_f64()
+        }
+        if hi <= lo { hi = lo + 1.0 }
+        let (a, b) = (q.zero + q.scale * lo, q.zero + q.scale * hi)
+        p.note("Die Werte von ${short_number(a, 4, ",")} bis ${short_number(b, 4, ",")} werden auf Schwarz bis Weiß abgebildet")
+    }
+    let at = p.alloc(w, h, .Rgba16, want)?
+    let k = (65535.0 / (hi - lo)).to_f32()
+    let down = q.scale < 0.0
+    let r = plain(w, h, 1, kind, true, 1.0, 8)
+    r.flip = 1
+    r.k = if down { [- k, - k, - k, 0.0] } else { [k, k, k, 0.0] }
+    let off = if down { (hi * 65535.0 / (hi - lo)).to_f32() } else { (- lo * 65535.0 / (hi - lo)).to_f32() }
+    r.b = [off, off, off, 65535.0]
+    if n == 1 {
+        p.fill(body, [], r, want)
+        return
+    }
+    for c in 0..3u64 {
+        let a: [u32; 4] = [KEEP, KEEP, KEEP, if c == 0 { ABSENT } else { KEEP }]
+        a[c] = 0
+        let part = clip(body, c * plane, plane)
+        paint(at, p.stride, addr(part), part.len(), [], Rows { a, ..r }, want.threads)
+    }
+}
+fn kind_number(k: Num) -> u32 { match k { .U8 => 0, .S8 => 1, .U16 => 2, .S16 => 3, .U32 => 4, .S32 => 5, .F16 => 6, .F32 => 7, .F64 => 8, .S64 => 9 } }

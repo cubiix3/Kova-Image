@@ -1,0 +1,305 @@
+namespace kova.shell
+
+// Everything here lives under HKEY_CURRENT_USER, belongs to Kova Image alone and can be taken back.
+// The key names are those of earlier versions, so their entries are taken over and removed too.
+
+pub const IMAGES: str = "jpg jpeg jpe jfif jif png apng gif bmp dib webp tif tiff ico cur icns svg svgz avif avifs heic heif hif jxl jp2 j2k jxr wdp hdp qoi psd psb exr hdr pfm fits fit xcf ora kra cr2 cr3 crw nef nrw arw sr2 srf srw dng orf rw2 raf pef rwl 3fr iiq erf kdc dcr mrw x3f mef dds tga targa icb vda vst ktx ktx2 pvr pnm ppm pgm pbm pam pcx xbm xpm ff"
+pub const VIDEOS: str = "mp4 m4v mov mkv webm avi mpg mpeg wmv"
+pub const AUDIOS: str = "mp3 m4a m4b aac wav flac wma ogg oga opus"
+
+pub struct ShellError { what: str }
+@derive(Copy, Eq)
+pub enum Feature { OpenWith, Thumbnails, Menu }
+@derive(Copy, Eq)
+pub enum State {
+    Off
+    On
+    /// Entries of another copy or version. Registering again repairs them.
+    Outdated
+}
+
+const HKCU: u64 = 0xFFFF_FFFF_8000_0001
+const HKLM: u64 = 0xFFFF_FFFF_8000_0002
+const CLASSES: str = "Software\\Classes"
+const APP: str = "Software\\Classes\\Applications\\kova-image.exe"
+const CAPS: str = "Software\\Kova\\Image\\Capabilities"
+const CLASS: str = "Software\\Classes\\CLSID\\{7C1D3A52-9E84-4B6F-8A07-52F0D9C3B1E6}"
+const CLASS_ID: str = "{7C1D3A52-9E84-4B6F-8A07-52F0D9C3B1E6}"
+const HANDLER: str = "ShellEx\\{E357FCCD-A995-4576-B01F-234630154E96}"
+/// Handler of Windows for every image with an installed codec. It does nothing without one.
+const WINDOWS_HANDLER: str = "{C7657C4A-9F68-40FA-A4DF-96BC08EB3551}"
+/// Value in a thumbnail key that remembers what stood there before.
+const BEFORE: str = "KovaImageBefore"
+const VERB: str = "shell\\KovaImage"
+
+pub shareable extern service Registry {
+    fn info(key: u64, class: u64, class_n: u64, r: u64, mut subs: u32, a: u64, b: u64, mut values: u32, c: u64, d: u64, e: u64, f: u64) -> i32 = "RegQueryInfoKeyW"
+    fn delete(root: u64, @ptr sub: [u16]) -> i32 = "RegDeleteKeyW"
+    fn expand(@ptr s: [u16], @ptr mut out: [u16], n: u32) -> u32 = "ExpandEnvironmentStringsW"
+    /// Lets tests work in a key of their own.
+    fn redirect(root: u64, to: u64) -> i32 = "RegOverridePredefKey"
+}
+
+/// Registers one feature for the program at `exe`. The answer is a message for the user.
+pub fn register(f: Feature, exe: str) -> str needs { kova.sys.Raw, Registry } fails { ShellError } {
+    let command = command_of(exe)?
+    let icon = "\"$exe\",0"
+    let text = match f {
+        .OpenWith => {
+            open_with(command, icon)?
+            "Kova Image steht jetzt unter „Öffnen mit“ und in den Standard-Apps."
+        }
+        .Thumbnails => {
+            let n = thumbnails(beside(exe))?
+            "Der Explorer zeigt jetzt Vorschaubilder von Kova Image für $n Dateitypen."
+        }
+        .Menu => {
+            for x in IMAGES.split(" ") { verb("$CLASSES\\SystemFileAssociations\\.$x\\$VERB", command, icon)? }
+            for x in VIDEOS.split(" ") { verb("$CLASSES\\SystemFileAssociations\\.$x\\$VERB", command, icon)? }
+            for x in AUDIOS.split(" ") { verb("$CLASSES\\SystemFileAssociations\\.$x\\$VERB", command, icon)? }
+            verb("$CLASSES\\Directory\\$VERB", command, icon)?
+            "„Mit Kova Image öffnen“ steht jetzt im Kontextmenü von Mediendateien und Ordnern."
+        }
+    }
+    tell_explorer()
+    text
+}
+/// Takes exactly the entries of one feature back.
+pub fn unregister(f: Feature) -> str needs { kova.sys.Raw, Registry } fails { ShellError } {
+    let text = match f {
+        .OpenWith => {
+            close_with(IMAGES, "KovaImage.Image")
+            close_with(VIDEOS, "KovaImage.Video")
+            close_with(AUDIOS, "KovaImage.Audio")
+            drop_value("Software\\RegisteredApplications", "Kova Image")
+            drop_tree(APP)
+            drop_tree(CAPS)
+            drop_empty("Software\\Kova\\Image")
+            drop_empty("Software\\Kova")
+            "Kova Image ist aus „Öffnen mit“ und den Standard-Apps entfernt."
+        }
+        .Thumbnails => {
+            for x in IMAGES.split(" ") { drop_handler(x) }
+            drop_tree(CLASS)
+            "Die Vorschaubilder von Kova Image sind abgemeldet."
+        }
+        .Menu => {
+            for x in IMAGES.split(" ") { drop_verb("SystemFileAssociations\\.$x") }
+            for x in VIDEOS.split(" ") { drop_verb("SystemFileAssociations\\.$x") }
+            for x in AUDIOS.split(" ") { drop_verb("SystemFileAssociations\\.$x") }
+            drop_verb("Directory")
+            "„Mit Kova Image öffnen“ ist aus dem Kontextmenü entfernt."
+        }
+    }
+    tell_explorer()
+    if status(f, "") != .Off { fail ShellError { what: "Einige Einträge ließen sich nicht entfernen, weil Windows den Zugriff verweigert" } }
+    text
+}
+pub fn status(f: Feature, exe: str) -> State needs { kova.sys.Raw, Registry } {
+    let (key, want) = match f {
+        .OpenWith => ("$APP\\shell\\open\\command", "\"$exe\" -- \"%1\"")
+        .Thumbnails => ("$CLASS\\InprocServer32", beside(exe))
+        .Menu => ("$CLASSES\\Directory\\$VERB\\command", "\"$exe\" -- \"%1\"")
+    }
+    let .Some(now) = read(HKCU, key, "") else { return .Off }
+    if now.lower() != want.lower() { return .Outdated }
+    // Formats may have been added since.
+    let full = match f {
+        .OpenWith => each(IMAGES, "OpenWithProgids", "KovaImage.Image") && each(VIDEOS, "OpenWithProgids", "KovaImage.Video") && each(AUDIOS, "OpenWithProgids", "KovaImage.Audio")
+        .Menu => each_verb(IMAGES) && each_verb(VIDEOS) && each_verb(AUDIOS)
+        .Thumbnails => {
+            let ok = true
+            for x in IMAGES.split(" ") { if !is_ours(x) && available(x) { ok = false } }
+            ok
+        }
+    }
+    if full { .On } else { .Outdated }
+}
+pub fn status_text(s: State) -> str {
+    match s { .Off => "Nicht eingerichtet", .On => "Eingerichtet", .Outdated => "Veraltet, bitte erneuern" }
+}
+/// Opens the page of Kova Image in the Windows settings, the only place where defaults can be chosen.
+pub fn open_default_apps(owner: u64) needs { kova.sys.Raw } fails { ShellError } {
+    let none = kova.sys.wide("")
+    if kova.sys.Win.shell_execute(owner, kova.sys.wide("open"), kova.sys.wide("ms-settings:defaultapps?registeredAppUser=Kova%20Image"), none, 0, 1) <= 32 {
+        fail ShellError { what: "Die Windows-Einstellungen für Standard-Apps lassen sich nicht öffnen" }
+    }
+}
+
+fn command_of(exe: str) -> str fails { ShellError } {
+    if exe.len() < 4 || !(exe[1..3] == ":\\" || exe.starts_with("\\\\")) || exe.contains("\"") { fail ShellError { what: "Der Programmpfad ist ungültig: $exe" } }
+    "\"$exe\" -- \"%1\""
+}
+/// The preview library next to the program.
+fn beside(exe: str) -> str {
+    let cut = exe.rfind("\\") ?? 0
+    "${exe[..cut]}\\kova_thumbnails.dll"
+}
+
+fn open_with(command: str, icon: str) needs { kova.sys.Raw } fails { ShellError } {
+    write(APP, "FriendlyAppName", "Kova Image")?
+    write("$APP\\shell\\open\\command", "", command)?
+    write("$APP\\DefaultIcon", "", icon)?
+    write(CAPS, "ApplicationName", "Kova Image")?
+    write(CAPS, "ApplicationDescription", "Bilder, Animationen, Videos und Musik ansehen und abspielen.")?
+    write(CAPS, "ApplicationIcon", icon)?
+    kind(IMAGES, "KovaImage.Image", "Bild (Kova Image)", command, icon)?
+    kind(VIDEOS, "KovaImage.Video", "Video (Kova Image)", command, icon)?
+    kind(AUDIOS, "KovaImage.Audio", "Audio (Kova Image)", command, icon)?
+    write("Software\\RegisteredApplications", "Kova Image", CAPS)?
+}
+fn kind(list: str, id: str, title: str, command: str, icon: str) needs { kova.sys.Raw } fails { ShellError } {
+    write("$CLASSES\\$id", "", title)?
+    write("$CLASSES\\$id\\DefaultIcon", "", icon)?
+    write("$CLASSES\\$id\\shell\\open\\command", "", command)?
+    for x in list.split(" ") {
+        write("$CAPS\\FileAssociations", ".$x", id)?
+        write("$APP\\SupportedTypes", ".$x", "")?
+        // Never the default of the extension, and never UserChoice.
+        put("$CLASSES\\.$x\\OpenWithProgids", id, 0, [])?
+    }
+}
+fn close_with(list: str, id: str) needs { kova.sys.Raw, Registry } {
+    for x in list.split(" ") {
+        drop_value("$CLASSES\\.$x\\OpenWithProgids", id)
+        drop_empty("$CLASSES\\.$x\\OpenWithProgids")
+        drop_empty("$CLASSES\\.$x")
+    }
+    drop_tree("$CLASSES\\$id")
+}
+fn each(list: str, sub: str, name: str) -> bool needs { kova.sys.Raw } {
+    for x in list.split(" ") { if read(HKCU, "$CLASSES\\.$x\\$sub", name) is .None { return false } }
+    true
+}
+
+fn verb(key: str, command: str, icon: str) needs { kova.sys.Raw } fails { ShellError } {
+    write(key, "", "Mit Kova Image öffnen")?
+    write(key, "Icon", icon)?
+    // Otherwise a selection of many files opens as many windows.
+    write(key, "MultiSelectModel", "Single")?
+    write("$key\\command", "", command)?
+}
+fn each_verb(list: str) -> bool needs { kova.sys.Raw } {
+    for x in list.split(" ") { if read(HKCU, "$CLASSES\\SystemFileAssociations\\.$x\\$VERB\\command", "") is .None { return false } }
+    true
+}
+fn drop_verb(class: str) needs { kova.sys.Raw, Registry } {
+    drop_tree("$CLASSES\\$class\\$VERB")
+    drop_empty("$CLASSES\\$class\\shell")
+    drop_empty("$CLASSES\\$class")
+}
+
+fn thumbnails(dll: str) -> u32 needs { kova.sys.Raw, Registry } fails { ShellError } {
+    if kova.sys.Win.file_attributes(kova.sys.long_path(dll)) == 0xFFFF_FFFF { fail ShellError { what: "Neben dem Programm fehlt kova_thumbnails.dll" } }
+    write(CLASS, "", "Kova Image thumbnail provider")?
+    write("$CLASS\\InprocServer32", "", dll)?
+    write("$CLASS\\InprocServer32", "ThreadingModel", "Both")?
+    let n = 0
+    for x in IMAGES.split(" ") {
+        let key = "$CLASSES\\.$x\\$HANDLER"
+        if !is_ours(x) {
+            if !available(x) { continue }
+            if read(HKCU, key, "") is .Some(old) { write(key, BEFORE, old)? }
+            write(key, "", CLASS_ID)?
+        }
+        n += 1
+    }
+    n
+}
+fn is_ours(x: str) -> bool needs { kova.sys.Raw } { same(read(HKCU, "$CLASSES\\.$x\\$HANDLER", "") ?? "", CLASS_ID) }
+fn same(a: str, b: str) -> bool { a.lower() == b.lower() }
+/// True when no other program shows previews for this type.
+fn available(x: str) -> bool needs { kova.sys.Raw, Registry } {
+    // For DDS the previews of game tools installed for all users stay in place but are overruled.
+    let roots: Vec<u64> = if x == "dds" { [HKCU] } else { [HKCU, HKLM] }
+    for root in roots {
+        for key in ["$CLASSES\\.$x\\$HANDLER", "$CLASSES\\SystemFileAssociations\\.$x\\$HANDLER"] {
+            let v = read(root, key, "") ?? ""
+            if v.len() > 0 && !same(v, WINDOWS_HANDLER) && !same(v, CLASS_ID) && !dead(v) { return false }
+        }
+    }
+    true
+}
+/// True for what an uninstalled program left behind: no class, or a library that is gone.
+fn dead(id: str) -> bool needs { kova.sys.Raw, Registry } {
+    for root in [HKCU, HKLM] {
+        let key = "$CLASSES\\CLSID\\$id"
+        if read(root, "$key\\InprocServer32", "") is .Some(raw) {
+            let out = kova.sys.units(32768)
+            let _ = Registry.expand(kova.sys.wide(raw.trim().replace("\"", "")), mut out, 32768)
+            let path = kova.sys.from_wide(out)
+            // A bare name is found through the system folders.
+            return path.contains("\\") && kova.sys.Win.file_attributes(kova.sys.long_path(path)) == 0xFFFF_FFFF
+        }
+        if exists(root, key) || exists(root, "$CLASSES\\PackagedCom\\ClassIndex\\$id") { return false }
+    }
+    true
+}
+fn drop_handler(x: str) needs { kova.sys.Raw, Registry } {
+    if !is_ours(x) { return }
+    let key = "$CLASSES\\.$x\\$HANDLER"
+    if read(HKCU, key, BEFORE) is .Some(old) {
+        write(key, "", old) catch { _ => {} }
+        drop_value(key, BEFORE)
+        return
+    }
+    drop_value(key, "")
+    drop_empty(key)
+    drop_empty("$CLASSES\\.$x\\ShellEx")
+    drop_empty("$CLASSES\\.$x")
+}
+fn tell_explorer() needs { kova.sys.Raw } { kova.sys.Win.shell_changed(0x0800_0000, 0, 0, 0) }
+
+fn exists(root: u64, path: str) -> bool needs { kova.sys.Raw } {
+    let key: u64 = 0
+    let ok = kova.sys.Win.reg_open(root, kova.sys.wide(path), 0, 1, mut key) == 0
+    if ok { let _ = kova.sys.Win.reg_close(key) }
+    ok
+}
+/// The text of a value; "" for a value of another type.
+fn read(root: u64, path: str, name: str) -> Option<str> needs { kova.sys.Raw } {
+    let key: u64 = 0
+    if kova.sys.Win.reg_open(root, kova.sys.wide(path), 0, 1, mut key) != 0 { return .None }
+    let kind: u32 = 0
+    let n: u32 = 0
+    let d = kova.sys.zeros(0)
+    let e = kova.sys.Win.reg_query(key, kova.sys.wide(name), 0, mut kind, mut d, mut n)
+    d = kova.sys.zeros(n.to_u64())
+    if (e == 0 || e == 234) && n > 0 { e = kova.sys.Win.reg_query(key, kova.sys.wide(name), 0, mut kind, mut d, mut n) }
+    let _ = kova.sys.Win.reg_close(key)
+    if e != 0 { return .None }
+    let s: Vec<u16> = []
+    if kind == 1 || kind == 2 { for i in 0..d.len() / 2 { s.push(kova.codec.le16(d, i * 2).to_u16()) } }
+    .Some(kova.sys.from_wide(s))
+}
+fn write(path: str, name: str, v: str) needs { kova.sys.Raw } fails { ShellError } {
+    let d: Vec<u8> = []
+    for c in kova.sys.wide(v) { d.push_u16_le(c) }
+    put(path, name, 1, d)?
+}
+fn put(path: str, name: str, kind: u32, d: [u8]) needs { kova.sys.Raw } fails { ShellError } {
+    let key: u64 = 0
+    let e = kova.sys.Win.reg_create(HKCU, kova.sys.wide(path), 0, 0, 0, 2, 0, mut key, 0)
+    if e == 0 {
+        e = kova.sys.Win.reg_set(key, kova.sys.wide(name), 0, kind, d, d.len().to_u32())
+        let _ = kova.sys.Win.reg_close(key)
+    }
+    if e != 0 { fail ShellError { what: "Windows verweigert den Eintrag in $path (Fehler $e)" } }
+}
+fn drop_value(path: str, name: str) needs { kova.sys.Raw } {
+    let key: u64 = 0
+    if kova.sys.Win.reg_open(HKCU, kova.sys.wide(path), 0, 2, mut key) != 0 { return }
+    let _ = kova.sys.Win.reg_delete_value(key, kova.sys.wide(name))
+    let _ = kova.sys.Win.reg_close(key)
+}
+fn drop_tree(path: str) needs { kova.sys.Raw } { let _ = kova.sys.Win.reg_delete_tree(HKCU, kova.sys.wide(path)) }
+/// Removes a key that holds nothing any more.
+fn drop_empty(path: str) needs { kova.sys.Raw, Registry } {
+    let key: u64 = 0
+    if kova.sys.Win.reg_open(HKCU, kova.sys.wide(path), 0, 1, mut key) != 0 { return }
+    let subs: u32 = 0
+    let values: u32 = 0
+    let e = Registry.info(key, 0, 0, 0, mut subs, 0, 0, mut values, 0, 0, 0, 0)
+    let _ = kova.sys.Win.reg_close(key)
+    if e == 0 && subs == 0 && values == 0 { let _ = Registry.delete(HKCU, kova.sys.wide(path)) }
+}

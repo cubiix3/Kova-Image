@@ -1,0 +1,102 @@
+namespace kova.media
+
+pub shareable extern service Os {
+    fn addr_f32(@ptr dst: [f32], src: u64, n: u64) -> u64 = "memcpy"
+    fn lock(l: u64) = "AcquireSRWLockExclusive"
+    fn unlock(l: u64) = "ReleaseSRWLockExclusive"
+    fn create_event(sa: u64, manual: i32, initial: i32, name: u64) -> u64 = "CreateEventW"
+    fn create_timer(sa: u64, name: u64, flags: u32, access: u32) -> u64 = "CreateWaitableTimerExW"
+    fn set_timer(h: u64, mut due: i64, period: i32, f: u64, arg: u64, resume: i32) -> i32 = "SetWaitableTimer"
+    fn cpus(group: u16) -> u32 = "GetActiveProcessorCount"
+    fn mm_enter(@ptr task: [u16], mut index: u32) -> u64 = "AvSetMmThreadCharacteristicsW"
+    fn mm_leave(h: u64) -> i32 = "AvRevertMmThreadCharacteristics"
+}
+
+/// Two running threads of one player: the presenter owns clock, sound and messages, the decoder
+/// fills frame slots and the sound ring. `Ctl` is only touched under the lock.
+@derive(Copy)
+pub struct Link { at: u64, ring: u64, ev_main: u64, ev_dec: u64 }
+
+@derive(Copy) @repr(C)
+pub struct Ctl {
+    quit: u32 = 0
+    /// Counts seeks. Results of an older one are thrown away.
+    gen: u32 = 0
+    target: f64 = 0.0
+    exact: u32 = 1
+    looping: u32 = 0
+    rate: f64 = 1.0
+    /// Sample rate of the sound device. 0 until it is known.
+    hz: u32 = 0
+    /// Decoder has reached the target of `gen`. `start` is where the clock begins.
+    ready: u32 = 0
+    start: f64 = 0.0
+    /// Sound frames per second of media, `hz / rate` rounded.
+    per_second: u32 = 0
+    /// Everything up to `end` was delivered.
+    eof: u32 = 0
+    end: f64 = 0.0
+    /// Time runs on across loops. The first repeat begins at `wrap`, each one lasts `lap`.
+    wrap: f64 = 0.0
+    lap: f64 = 0.0
+    /// Real length, known once the end was seen.
+    length: f64 = 0.0
+    failed: u32 = 0
+    hardware: u32 = 0
+    first: u32 = 0
+    queued: u32 = 0
+    /// One bit per slot that waits in the queue.
+    held: u32 = 0
+    written: u64 = 0
+    taken: u64 = 0
+    /// The presenter's clock, so the decoder can skip what is already late.
+    running: u32 = 0
+    clock_v: f64 = 0.0
+    clock_t: f64 = 0.0
+}
+/// A finished frame: `v` on the running time line, `pos` within the file.
+@derive(Copy) @repr(C)
+pub struct Shot { slot: u32, index: u32, v: f64, pos: f64 }
+
+const RING: u64 = 262_144
+const SHOTS: u64 = 1024
+
+fn Link.new() -> Link needs { kova.sys.Raw, Os } {
+    let at = kova.sys.Win.valloc(0, 4096, 0x3000, 4)
+    let l = Link { at, ring: kova.sys.Win.valloc(0, RING * 8, 0x3000, 4), ev_main: Os.create_event(0, 0, 0, 0), ev_dec: Os.create_event(0, 0, 0, 0) }
+    std.ffi.MutPtr.from_raw<Ctl>(at + 64).write(Ctl {})
+    l
+}
+fn Link.free(l: Link) needs { kova.sys.Raw } {
+    let _ = kova.sys.Win.vfree(l.at, 0, 0x8000)
+    let _ = kova.sys.Win.vfree(l.ring, 0, 0x8000)
+    let _ = kova.sys.Win.close(l.ev_main)
+    let _ = kova.sys.Win.close(l.ev_dec)
+}
+fn Link.get(l: Link) -> Ctl needs { std.Unsafe, Os } {
+    Os.lock(l.at)
+    let c = std.ffi.Ptr.from_raw<Ctl>(l.at + 64).read()
+    Os.unlock(l.at)
+    c
+}
+fn Link.edit(l: Link, f: (mut Ctl) -> ()) needs { std.Unsafe, Os } {
+    Os.lock(l.at)
+    let c = std.ffi.Ptr.from_raw<Ctl>(l.at + 64).read()
+    f(mut c)
+    std.ffi.MutPtr.from_raw<Ctl>(l.at + 64).write(c)
+    Os.unlock(l.at)
+}
+fn Link.shot(l: Link, i: u32) -> Shot needs { std.Unsafe } { std.ffi.Ptr.from_raw<Shot>(l.at + SHOTS + (i % 8).to_u64() * 24).read() }
+fn Link.put_shot(l: Link, i: u32, s: Shot) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Shot>(l.at + SHOTS + (i % 8).to_u64() * 24).write(s) }
+
+/// Seconds of the performance counter, the time base of `IAudioClock` too.
+fn seconds() -> f64 needs { kova.sys.Win } {
+    let t: i64 = 0
+    let f: i64 = 0
+    let _ = kova.sys.Win.qpc(mut t)
+    let _ = kova.sys.Win.qpf(mut f)
+    t.to_f64() / f.to_f64()
+}
+fn Ctl.now(c: Ctl) -> f64 needs { kova.sys.Win } {
+    if c.running == 0 { c.clock_v } else { c.clock_v + (seconds() - c.clock_t) * c.rate }
+}

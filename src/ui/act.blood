@@ -1,0 +1,878 @@
+namespace kova.ui
+
+pub fn App.is_favorite(a: App) -> bool { a.want.path.len() > 0 && a.favorites.contains(a.want.path) }
+
+/// Runs a command that needs nothing but the app state. Everything else is queued for `outer`.
+pub fn App.run(mut a: App, c: Cmd) needs { Ui } {
+    let i = a.cur()
+    let has = i < a.shots.len()
+    let (mx, my) = a.middle()
+    a.dirty = true
+    match c {
+        .Next => a.go(a.index + 1)
+        .Prev => a.go(a.index - 1)
+        .First => a.go(0)
+        .Last => a.go(a.list.count.to_i64() - 1)
+        .NextFavorite => {
+            if a.favorites.len() == 0 { return }
+            let at_fav = a.favorites.index_of(a.want.path) ?? a.favorites.len() - 1
+            let p = a.favorites[(at_fav + 1) % a.favorites.len()].clone()
+            a.open(p)
+        }
+        .Slideshow => {
+            a.slideshow = !a.slideshow
+            if a.slideshow {
+                let _ = kova.sys.Win.set_timer(a.hwnd, TIMER_SLIDE, a.set.number("slideshow_seconds") * 1000, 0)
+                if !a.fullscreen { a.outer.push(.Run(.Fullscreen)) }
+            } else { let _ = kova.sys.Win.kill_timer(a.hwnd, TIMER_SLIDE) }
+        }
+        .Favorite => {
+            if a.want.path.len() == 0 { return }
+            if a.is_favorite() {
+                let k = a.favorites.index_of(a.want.path) ?? 0
+                let _ = a.favorites.remove(k) catch { _ => return }
+            } else { a.favorites.push(a.want.path.clone()) }
+            a.set.changed = true
+        }
+        .ZoomIn => a.zoom_step(1.0, mx, my)
+        .ZoomOut => a.zoom_step(-1.0, mx, my)
+        .Fit => a.set_fit(0)
+        .FitWidth => a.set_fit(1)
+        .FitHeight => a.set_fit(2)
+        .Actual => a.set_fit(3)
+        .TurnRight => a.rotate(1)
+        .TurnLeft => a.rotate(3)
+        .FlipH => { a.fh = !a.fh }
+        .FlipV => { a.fv = !a.fv }
+        .Compare => {
+            if a.compare {
+                a.compare = false
+                kova.sys.release(mut a.pin.bmp)
+                a.pin = Pane {}
+            } else if has && a.shots[i].base != 0 {
+                a.compare = true
+                a.pin = Pane { shot: a.main.shot }
+                if a.index + 1 < a.list.count.to_i64() { a.go(a.index + 1) } else if a.index > 0 { a.go(a.index - 1) }
+            }
+        }
+        .Film => {
+            a.film = !a.film
+            a.minimal = false
+            a.film_at = -1.0
+            a.note_view()
+        }
+        .Info => a.panel(0)
+        .Inspector => a.panel(1)
+        .Standard => a.mode(0)
+        .Extended => a.mode(1)
+        .Minimal => a.mode(if a.view_mode == 2 { 0 } else { 2 })
+        .Developer => a.mode(3)
+        .Borderless => {
+            let on = !a.borderless
+            a.mode(if on { 2 } else { 0 })
+            a.borderless = on
+        }
+        .Rgba => { a.channel = 0 }
+        .Rgb => { a.channel = 1 }
+        .Red => { a.channel = 2 }
+        .Green => { a.channel = 3 }
+        .Blue => { a.channel = 4 }
+        .Alpha => { a.channel = 5 }
+        .Normals => { a.channel = if a.channel == 6 { 0 } else { 6 } }
+        .NextChannel => { a.channel = (a.channel + 1) % 6 }
+        .PageNext | .PagePrev => {
+            if !has { return }
+            let k = a.want.dup()
+            let up = c is .PageNext
+            let mips: u32 = match a.shots[i].texture { .Some(t) => t.mips, .None => 1 }
+            if mips > 1 {
+                if up && k.mip + 1 < mips { k.mip += 1 } else if !up && k.mip > 0 { k.mip -= 1 } else { return }
+            } else if up && k.page + 1 < a.shots[i].pages { k.page += 1 } else if !up && k.page > 0 { k.page -= 1 } else { return }
+            a.again(move k)
+        }
+        .FaceNext | .FacePrev => {
+            if !has { return }
+            let k = a.want.dup()
+            let n: u32 = match a.shots[i].texture { .Some(t) => t.faces * t.layers * (if t.depth > 1 { (t.depth >> k.mip) + (if t.depth >> k.mip == 0 { 1u32 } else { 0u32 }) } else { 1u32 }), .None => 1 }
+            if c is .FaceNext && k.face + 1 < n { k.face += 1 } else if c is .FacePrev && k.face > 0 { k.face -= 1 } else { return }
+            a.again(move k)
+        }
+        .Develop => {
+            let k = a.want.dup()
+            k.develop = 1 - k.develop
+            a.again(move k)
+        }
+        .Reload => {
+            let k = a.want.dup()
+            let at_shot = a.find_shot(k)
+            if at_shot < a.shots.len() && !(a.main.shot == a.shots[at_shot].id && a.shots[at_shot].base != 0) { a.forget_shot(at_shot) } else if at_shot < a.shots.len() {
+                // Keep the pixels on screen, but make the key unknown so that it is decoded again.
+                a.shots[at_shot].key.path = ""
+            }
+            a.stop_player()
+            a.again(move k)
+            if a.folder.len() > 0 { a.scan() }
+        }
+        .Play => {
+            if !a.player.on { return }
+            if a.player.ended {
+                a.tell(kova.ipc.SEEK, .Some(0.0), .Some(1))
+                a.player.ended = false
+                a.player.paused = false
+                a.tell(kova.ipc.PAUSE, .None, .Some(0))
+                return
+            }
+            a.player.paused = !a.player.paused
+            a.tell(kova.ipc.PAUSE, .None, .Some(if a.player.paused { 1 } else { 0 }))
+        }
+        .SeekBack => a.seek(a.player.pos - 5.0)
+        .SeekOn => a.seek(a.player.pos + 5.0)
+        .StepBack => a.step(0xFFFF_FFFF)
+        .StepOn => a.step(1)
+        .Mute => {
+            a.set.set("muted", 1 - a.set.get("muted"))
+            a.tell_volume()
+        }
+        .Louder | .Quieter => {
+            a.set.set("volume", a.set.get("volume") + if c is .Louder { 5i32 } else { -5i32 })
+            if c is .Louder { a.set.set("muted", 0) }
+            a.tell_volume()
+            if a.player.on && a.player.kind != 3 { a.say("Lautstärke ${a.set.get("volume")} %") }
+        }
+        .Loop => {
+            a.player.looping = !a.player.looping
+            a.tell(kova.ipc.LOOP, .None, .Some(if a.player.looping { 1 } else { 0 }))
+        }
+        .Slower => a.speed(a.player.rate / 1.25)
+        .Faster => a.speed(a.player.rate * 1.25)
+        .Settings => a.dialog(.Settings, a.group)
+        .Shortcuts => a.dialog(.Settings, 12)
+        .About => a.dialog(.Settings, 15)
+        .Errors => a.dialog(.Error, a.group)
+        .Menu => a.open_title(0)
+        .Rename => {
+            if a.want.path.len() == 0 { return }
+            let name = name_of(a.want.path)
+            let stem = std.utf16.utf8_to_utf16(name[0..name.rfind(".") ?? name.len()]).len()
+            a.field = Field.of(name, 0, stem)
+            a.dialog(.Rename, a.group)
+        }
+        .Delete => {
+            if !has || a.shots[i].key.path != a.want.path { return }
+            if a.set.on("confirm_delete") { a.dialog(.Delete, a.group) } else { a.outer.push(.DoDelete) }
+        }
+        .ClearCache => {
+            let k: u64 = 0
+            while k < a.shots.len() { if a.shots[k].id == a.main.shot || (a.compare && a.shots[k].id == a.pin.shot) { k += 1 } else { a.forget_shot(k) } }
+            a.drop_thumbs()
+            a.say("Der Cache ist geleert")
+        }
+        .ResetAll => {
+            for k in 0..a.set.list.len() {
+                let f = a.set.list[k].first
+                a.set.put(k, f)
+            }
+            a.set.keys = []
+            a.set.changed = true
+            a.keys = a.set.key_map()
+            a.applied()
+        }
+        .Forget => {
+            a.favorites.clear()
+            a.set.state.clear()
+            a.set.changed = true
+            a.say("Favoriten und gespeicherter Zustand sind gelöscht")
+        }
+        .Exit => a.outer.push(.Close)
+        .Nothing => {}
+        _ => a.outer.push(.Run(c))
+    }
+}
+fn App.again(mut a: App, move k: Key) needs { Ui } {
+    a.want = move k
+    a.want_at = kova.sys.now_us()
+    a.waiting = true
+    a.load()
+}
+pub fn App.set_fit(mut a: App, f: u32) {
+    a.fit = f
+    a.px = 0.0
+    a.py = 0.0
+}
+fn App.rotate(mut a: App, by: u32) {
+    a.turn = (a.turn + by) & 3
+    // A quarter turn swaps the meaning of the two mirror axes.
+    let t = a.fh
+    a.fh = a.fv
+    a.fv = t
+    a.px = 0.0
+    a.py = 0.0
+}
+fn App.panel(mut a: App, tab: u32) {
+    if a.side && a.tab == tab { a.side = false } else {
+        a.side = true
+        a.tab = tab
+    }
+    a.side_scroll = 0.0
+    a.minimal = false
+    a.note_view()
+}
+fn App.note_view(mut a: App) { a.view_mode = if a.minimal { 2 } else if a.side && a.film && a.tab == 0 { 1 } else if a.side && a.film { 3 } else if a.side || a.film { 4 } else { 0 } }
+pub fn App.mode(mut a: App, m: u32) {
+    a.view_mode = m
+    a.minimal = m == 2
+    a.borderless = false
+    a.side = m == 1 || m == 3
+    a.film = m == 1 || m == 3
+    a.tab = if m == 3 { 1 } else { 0 }
+    a.film_at = -1.0
+    a.side_scroll = 0.0
+}
+fn App.dialog(mut a: App, d: Dlg, group: u32) {
+    a.dlg = d
+    a.group = group
+    a.scroll = 0.0
+    a.capture_key = -1
+    a.focus = .Nothing
+    a.popup = .None
+    a.tip_on = false
+}
+fn App.seek(mut a: App, to: f64) needs { Ui } {
+    if !a.player.on || a.player.kind == 3 { return }
+    let t = if to < 0.0 { 0.0 } else if to > a.player.duration { a.player.duration } else { to }
+    a.player.pos = t
+    a.player.ended = false
+    a.tell(kova.ipc.SEEK, .Some(t), .Some(1))
+}
+fn App.step(mut a: App, by: u32) needs { Ui } {
+    if !a.player.on || a.player.kind == 2 { return }
+    a.player.paused = true
+    a.tell(kova.ipc.STEP, .None, .Some(by))
+}
+fn App.speed(mut a: App, r: f64) needs { Ui } {
+    if !a.player.on { return }
+    let v = if r < 0.25 { 0.25 } else if r > 4.0 { 4.0 } else { r }
+    if v > 0.95 && v < 1.05 { v = 1.0 }
+    a.player.rate = v
+    a.tell(kova.ipc.RATE, .Some(v), .None)
+    a.say("Geschwindigkeit ${trim_number(v)}×")
+}
+fn App.tell_volume(mut a: App) needs { Ui } { if a.player.on { a.tell(kova.ipc.VOLUME, .Some(a.set.get("volume").to_f64() / 100.0), .Some(a.set.get("muted").to_u32())) } }
+
+/// Settings that take effect outside the next paint.
+pub fn App.applied(mut a: App) needs { Ui } {
+    a.g.k = a.dpi * a.set.number("ui_scale").to_f32() / 125.0
+    a.film_at = -1.0
+    let on: i32 = 1
+    // SPI_GETCLIENTAREAANIMATION
+    let _ = kova.sys.Win.system_param(0x1042, 0, mut on, 0)
+    a.light = a.set.word("theme") == "light" || (a.set.word("theme") == "system" && windows_light())
+    let dark: u32 = if a.light { 0 } else { 1 }
+    let _ = kova.sys.Win.dwm_attr(a.hwnd, 20, mut dark, 4)
+    let edge: u32 = if a.light { 0x00C8C4C2 } else { 0x00302C2A }
+    let _ = kova.sys.Win.dwm_attr(a.hwnd, 34, mut edge, 4)
+    a.motion = on != 0 && a.set.on("animations")
+    a.dirty = true
+}
+fn windows_light() -> bool needs { kova.sys.Raw } {
+    let key: u64 = 0
+    if kova.sys.Win.reg_open(0xFFFF_FFFF_8000_0001, kova.sys.wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), 0, 0x20019, mut key) != 0 { return false }
+    let v = kova.sys.zeros(4)
+    let kind: u32 = 0
+    let n: u32 = 4
+    let ok = kova.sys.Win.reg_query(key, kova.sys.wide("AppsUseLightTheme"), 0, mut kind, mut v, mut n) == 0
+    let _ = kova.sys.Win.reg_close(key)
+    ok && v[0] != 0
+}
+/// Finds the colour profile Windows assigns to the monitor under the window. True when it changed.
+pub fn App.find_screen(mut a: App) -> bool needs { Ui } {
+    let path = ""
+    if a.set.on("monitor_profile") {
+        let r = kova.sys.Rect { l: 0, t: 0, r: 0, b: 0 }
+        let i = kova.sys.MonitorName { size: 104, monitor: r, work: r, flags: 0, name: [0; 32] }
+        let _ = kova.sys.Win.monitor_name(kova.sys.Win.monitor_from_window(a.hwnd, 2), mut i)
+        let name: Vec<u16> = []
+        for c in i.name { name.push(c) }
+        let dc = kova.sys.Win.create_dc(name, name, 0, 0)
+        let buf = kova.sys.units(1024)
+        let n: u32 = 1024
+        if dc != 0 && kova.sys.Win.icm_profile(dc, mut n, mut buf) != 0 { path = kova.sys.from_wide(buf) }
+        if dc != 0 { let _ = kova.sys.Win.delete_dc(dc) }
+    }
+    if path == a.screen { return false }
+    a.screen = path
+    true
+}
+/// Decodes everything again because the colours on screen follow other rules now.
+pub fn App.recolor(mut a: App) needs { Ui } {
+    let n: u64 = 0
+    while n < a.shots.len() { if a.shots[n].id == a.main.shot || (a.compare && a.shots[n].id == a.pin.shot) { n += 1 } else { a.forget_shot(n) } }
+    if a.want.path.len() > 0 { a.run(.Reload) }
+}
+fn App.put(mut a: App, i: u32, v: i32) needs { Ui } {
+    let k = i.to_u64()
+    let old = a.set.list[k].value
+    a.set.put(k, v)
+    if a.set.list[k].value == old { return }
+    let key = a.set.list[k].key.clone()
+    a.dirty = true
+    if key == "ui_scale" || key == "animations" || key == "theme" { a.applied() }
+    if (key == "sort" || key == "sort_descending" || key == "natural_sort") && a.folder.len() > 0 { a.scan() }
+    if key == "volume" || key == "muted" { a.tell_volume() }
+    if key == "fit" { a.set_fit(a.set.get("fit").to_u32()) }
+    if key == "cache_mb" { a.trim() }
+    if key == "renderer" { a.outer.push(.Refresh) }
+    if key == "icc" || key == "monitor_profile" || key == "raw" {
+        let _ = a.find_screen()
+        a.want.develop = if a.set.word("raw") == "develop" { 1 } else { 0 }
+        a.recolor()
+    }
+}
+
+/// Carries out what a hit area stands for.
+pub fn App.activate(mut a: App, act: Act) needs { Ui } {
+    a.dirty = true
+    match act {
+        .Run(c) => a.run(c)
+        .Title(n) => a.open_title(n)
+        .Item(level, i) => a.choose_item(level, i)
+        .Film(i) => {
+            let to = i.to_i64()
+            if to == a.index { return }
+            a.forward = to > a.index
+            a.index = to
+            let p = a.path_at(to)
+            a.show(p)
+        }
+        .Crumb(i) => {
+            let list = a.crumbs()
+            if i.to_u64() < list.len() { a.outer.push(.OpenPath(list[i.to_u64()].1.clone())) }
+        }
+        .Tab(t) => {
+            a.tab = t
+            a.side_scroll = 0.0
+            a.note_view()
+        }
+        .Fold(f) => { a.folds[f.to_u64()] = !a.folds[f.to_u64()] }
+        .Row(i) => { if i.to_u64() < a.rows.len() { a.outer.push(.Copy(a.rows[i.to_u64()].clone())) } }
+        .Put(i, v) => a.put(i, v)
+        .Choose(i) => {
+            let items = a.choices(a.set.list[i.to_u64()].key.clone(), "").sub
+            let b = a.box_of(act)
+            a.open_menu(move items, b.x, b.b() + a.u(2.0), -1)
+        }
+        .Group(g) => a.dialog(.Settings, g)
+        .Key(i) => { a.capture_key = i.to_i32() }
+        .Button(n) => a.press_button(n)
+        .Zoom(p) => {
+            let (x, y) = a.middle()
+            a.zoom_to(p.to_f32() / 100.0, x, y)
+        }
+        .Favorite(i) => { if i.to_u64() < a.favorites.len() {
+            let p = a.favorites[i.to_u64()].clone()
+            a.open(p)
+        } }
+        .Speed(p) => a.speed(p.to_f64() / 100.0)
+        .SideClose => {
+            a.side = false
+            a.note_view()
+        }
+        .ZoomMenu => {
+            let v: Vec<Item> = [a.tick(.Fit, true, a.fit == 0), a.tick(.FitWidth, true, a.fit == 1), a.tick(.FitHeight, true, a.fit == 2), line()]
+            let now = (a.scale() * 100.0).round().to_u32()
+            for p in [10u32, 25, 33, 50, 67, 100, 150, 200, 300, 400, 800, 1600] { v.push(Item { label: "$p %", act: .Zoom(p), check: now == p }) }
+            let b = a.box_of(act)
+            a.open_menu(move v, b.x, b.b() + a.u(2.0), -1)
+        }
+        .SpeedMenu => {
+            let v: Vec<Item> = []
+            for p in [25u32, 50, 75, 100, 125, 150, 200, 400] { v.push(Item { label: "${trim_number(p.to_f64() / 100.0)}×", act: .Speed(p), check: (a.player.rate * 100.0).round().to_u32() == p }) }
+            let b = a.box_of(act)
+            a.open_menu(move v, b.x, b.y - a.u(262.0), -1)
+        }
+        .HistMode => { a.hist_log = !a.hist_log }
+        .SwatchCopy => {
+            if a.pick is .Some(p) {
+                let c = a.color_at(p.0, p.1) ?? 0
+                a.outer.push(.Copy("#${hex2(c >> 16 & 255)}${hex2(c >> 8 & 255)}${hex2(c & 255)}"))
+            }
+        }
+        .Minimize => a.outer.push(.Minimize)
+        .Maximize => a.outer.push(.Maximize)
+        .Close => a.outer.push(.Close)
+        _ => {}
+    }
+}
+fn App.box_of(a: App, act: Act) -> Box4 {
+    let b = at(0.0, 0.0, 0.0, 0.0)
+    for h in a.hits { if h.act == act { b = h.b } }
+    b
+}
+fn App.press_button(mut a: App, n: u32) needs { Ui } {
+    let d = a.dlg
+    if n == 2 {
+        let i = a.cur()
+        if i < a.shots.len() { if a.shots[i].fault is .Some(f) {
+            let t = "Kova Image $VERSION\nFehlerart: ${fault_name(f.0)}\nUrsache: ${f.1}\nFormat: ${a.shots[i].format}\nDecoder: ${a.shots[i].decoder}\n"
+            for x in a.shots[i].notes { t.push("Versuch: $x\n") }
+            a.outer.push(.Copy(move t))
+        } }
+        return
+    }
+    a.dlg = .Closed
+    a.capture_key = -1
+    if n == 1 { if d is .Rename { a.outer.push(.DoRename) } else if d is .Delete { a.outer.push(.DoDelete) } }
+}
+fn App.choose_item(mut a: App, level: u32, i: u32) needs { Ui } {
+    let act: Act = .Nothing
+    let sub = false
+    if a.popup is .Some(p) {
+        let n = i.to_u64()
+        if level == 0 {
+            if n < p.items.len() && p.items[n].on {
+                act = p.items[n].act
+                sub = p.items[n].sub.len() > 0
+            }
+        } else if p.open >= 0 && n < p.items[p.open.to_u64()].sub.len() && p.items[p.open.to_u64()].sub[n].on { act = p.items[p.open.to_u64()].sub[n].act }
+    }
+    if sub {
+        a.open_sub(i.to_i32())
+        return
+    }
+    if act is .Nothing { return }
+    a.popup = .None
+    a.activate(act)
+}
+
+// Mouse
+
+pub fn App.hit_at(a: App, x: f32, y: f32) -> Act {
+    let act: Act = .Nothing
+    for h in a.hits { if h.b.has(x, y) { act = h.act } }
+    act
+}
+pub fn App.mouse_move(mut a: App, x: f32, y: f32) needs { Ui } {
+    if x == a.mx && y == a.my { return }
+    let dx = x - a.mx
+    let dy = y - a.my
+    a.mx = x
+    a.my = y
+    if a.tip_on {
+        a.tip_on = false
+        a.dirty = true
+    }
+    if a.fullscreen { a.wake() }
+    if a.borderless && !a.fullscreen && (y >= 0.0 && y < a.u(39.0)) != (a.l.title.h > 0.0) { a.dirty = true }
+    match a.down {
+        .Picture => {
+            if !a.moved && (x - a.drag_x).abs() + (y - a.drag_y).abs() < 4.0 { return }
+            if !a.moved {
+                a.moved = true
+                dx = x - a.drag_x
+                dy = y - a.drag_y
+            }
+            if a.fit != 4 {
+                a.zoom = a.scale()
+                a.fit = 4
+            }
+            a.px += dx
+            a.py += dy
+            a.settle()
+            a.dirty = true
+            return
+        }
+        .Seek | .Volume | .Slide(_) => {
+            a.drag_value(false)
+            return
+        }
+        .Edge => {
+            let v = ((a.w - x) / a.g.k).round().to_i32()
+            a.set.set("side_width", v)
+            a.dirty = true
+            return
+        }
+        .Film(_) => {
+            // Dragging the strip scrolls it.
+            if a.moved || (x - a.drag_x).abs() > 5.0 {
+                if !a.moved { dx = x - a.drag_x }
+                a.moved = true
+                a.scroll_film(- dx)
+                return
+            }
+        }
+        .Field => {
+            a.field.at = a.field_at(x)
+            a.dirty = true
+            return
+        }
+        _ => {}
+    }
+    let act = a.hit_at(x, y)
+    if act != a.hot {
+        a.hot = act
+        a.dirty = true
+        let _ = kova.sys.Win.set_timer(a.hwnd, TIMER_TIP, 550, 0)
+        if act is .Item(level, i) { a.hover_item(level, i) }
+        if act is .Title(n) {
+            let other = if a.popup is .Some(p) { p.title >= 0 && p.title != n.to_i32() } else { false }
+            if other { a.open_title(n) }
+        }
+    }
+    if a.side && a.tab == 1 && a.folds[4] {
+        let p = if act is .Picture { a.pixel_at(x, y) } else { a.pick }
+        if p != a.pick {
+            a.pick = p
+            a.dirty = true
+        }
+    }
+    if act is .HistMode { a.dirty = true }
+}
+fn App.hover_item(mut a: App, level: u32, i: u32) needs { Ui } {
+    let open = false
+    let p = a.popup.take()
+    if p is .Some(q) {
+        if level == 0 {
+            open = q.open != i.to_i32()
+            a.popup = .Some(Popup { items: move q.items, b: q.b, title: q.title, hot: i.to_i32(), open: q.open, sub: q.sub, sub_hot: -1 })
+        } else { a.popup = .Some(Popup { items: move q.items, b: q.b, title: q.title, hot: q.hot, open: q.open, sub: q.sub, sub_hot: i.to_i32() }) }
+    }
+    if open { a.open_sub(i.to_i32()) }
+}
+fn App.drag_value(mut a: App, done: bool) needs { Ui } {
+    let b = a.box_of(a.down)
+    if b.w <= 0.0 { return }
+    let r = a.u(6.0)
+    let v = limit((a.mx - b.x - r) / (b.w - 2.0 * r), 0.0, 1.0)
+    a.dirty = true
+    match a.down {
+        .Volume => {
+            a.set.set("volume", (v * 100.0).round().to_i32())
+            a.set.set("muted", 0)
+            a.tell_volume()
+        }
+        .Seek => {
+            a.player.seeking = !done
+            a.seek(v.to_f64() * a.player.duration)
+        }
+        .Slide(i) => {
+            if a.set.list[i.to_u64()].kind is .Range(lo, hi, step, _) {
+                let raw = (v * (hi - lo).to_f32() / step.to_f32()).round().to_i32() * step + lo
+                a.put(i, raw)
+            }
+        }
+        _ => {}
+    }
+}
+/// Returns whether the mouse should stay captured.
+pub fn App.mouse_down(mut a: App, twice: bool) needs { Ui } {
+    a.kbd = false
+    a.focus = .Nothing
+    a.tip_on = false
+    a.dirty = true
+    let act = a.hit_at(a.mx, a.my)
+    a.hot = act
+    let was: i32 = if a.popup is .Some(p) { p.title } else { -2 }
+    if was != -2 {
+        if act is .Item(_, _) | .Panel { return }
+        a.popup = .None
+        if act is .Title(n) {
+            if was != n.to_i32() { a.open_title(n) }
+            return
+        }
+        if !(act is .Title(_)) { return }
+    }
+    if act is .Title(n) {
+        a.open_title(n)
+        return
+    }
+    if a.capture_key >= 0 && !(act is .Key(_)) { a.capture_key = -1 }
+    if act is .Picture && twice {
+        a.outer.push(.Run(.Fullscreen))
+        return
+    }
+    a.down = act
+    a.moved = false
+    a.drag_x = a.mx
+    a.drag_y = a.my
+    if act is .Seek | .Volume | .Slide(_) { a.drag_value(false) }
+    if act is .Field {
+        a.field.at = a.field_at(a.mx)
+        a.field.mark = a.field.at
+    }
+}
+pub fn App.mouse_up(mut a: App) needs { Ui } {
+    let act = a.hit_at(a.mx, a.my)
+    let d = a.down
+    if d is .Seek | .Volume | .Slide(_) { a.drag_value(true) }
+    a.down = .Nothing
+    a.dirty = true
+    if act is .Item(_, _) {
+        a.activate(act)
+        return
+    }
+    if d is .Picture {
+        if !a.moved && a.player.on && a.player.kind == 1 && act is .Picture { a.run(.Play) }
+        return
+    }
+    if d is .Nothing || a.moved { return }
+    if act == d { a.activate(act) }
+}
+fn App.scroll_film(mut a: App, by: f32) needs { Ui } {
+    let max = a.film_max()
+    a.film_at = if max <= 0.0 { 0.0 } else { limit(a.film_at + by, 0.0, max) }
+    a.dirty = true
+    a.next_thumb()
+}
+pub fn App.wheel_by(mut a: App, delta: i32, ctrl: bool, shift: bool) needs { Ui } {
+    let act = a.hit_at(a.mx, a.my)
+    let turn = delta.to_f32() / 120.0
+    if a.popup is .Some(_) { return }
+    if a.dlg is .Settings {
+        a.scroll -= turn * a.u(110.0)
+        a.dirty = true
+        return
+    }
+    if !(a.dlg is .Closed) { return }
+    if a.l.film.has(a.mx, a.my) {
+        a.scroll_film(- turn * FILM_PITCH * a.g.k)
+        return
+    }
+    if a.l.side.has(a.mx, a.my) {
+        a.side_scroll -= turn * a.u(84.0)
+        a.dirty = true
+        return
+    }
+    if act is .Volume {
+        a.run(if delta > 0 { .Louder } else { .Quieter })
+        return
+    }
+    if !(act is .Picture) { return }
+    if ctrl || (a.set.on("wheel_zoom") && !shift) {
+        a.zoom_step(turn, a.mx, a.my)
+        return
+    }
+    a.wheel += delta
+    while a.wheel >= 120 {
+        a.wheel -= 120
+        a.go(a.index - 1)
+    }
+    while a.wheel <= -120 {
+        a.wheel += 120
+        a.go(a.index + 1)
+    }
+}
+/// Shows the controls and the cursor in full screen for a moment.
+fn App.wake(mut a: App) needs { Ui } {
+    let near = a.my < a.u(120.0) || a.my > a.h - a.u(140.0)
+    let show = near || !a.set.on("auto_hide")
+    if a.overlay != show {
+        a.overlay = show
+        a.dirty = true
+    }
+    a.cursor_off = false
+    let _ = kova.sys.Win.set_timer(a.hwnd, TIMER_HIDE, 2000, 0)
+}
+
+// Keyboard
+
+fn App.move_focus(mut a: App, by: i64) {
+    let v: Vec<Act> = []
+    let from: u64 = 0
+    // A dialog covers everything registered before its first panel.
+    if !(a.dlg is .Closed) { for i in 0..a.hits.len() { if a.hits[i].act is .Panel && a.hits[i].b.w >= a.w { from = i } } }
+    for i in from..a.hits.len() { if a.hits[i].focus && a.hits[i].b.h > 0.0 && !v.contains(a.hits[i].act) { v.push(a.hits[i].act) } }
+    if v.len() == 0 { return }
+    let n = v.len().to_i64()
+    let now = if v.contains(a.focus) { (v.index_of(a.focus) ?? 0).to_i64() } else if by > 0 { -1i64 } else { n }
+    a.focus = v[((now + by + n) % n).to_u64()]
+    a.kbd = true
+    a.dirty = true
+}
+/// Returns whether the key was used.
+pub fn App.key_down(mut a: App, k: u32, ctrl: bool, shift: bool, alt: bool) -> bool needs { Ui } {
+    if k == 16 || k == 17 || k == 18 { return false }
+    a.tip_on = false
+    let code = k | (if ctrl { CTRL } else { 0 }) | (if shift { SHIFT } else { 0 }) | (if alt { ALT } else { 0 })
+    if a.capture_key >= 0 {
+        a.capture(k, code)
+        return true
+    }
+    if a.popup is .Some(_) { return a.menu_key(k) }
+    if !(a.dlg is .Closed) { return a.dialog_key(k, ctrl, shift) }
+    if k == 9 && !alt && !ctrl {
+        a.move_focus(if shift { -1 } else { 1 })
+        return true
+    }
+    if a.kbd && !(a.focus is .Nothing) && (k == 13 || k == 32) {
+        a.press_focus()
+        return true
+    }
+    if k == 27 {
+        a.escape()
+        return true
+    }
+    if a.keys.lookup(code) is .Some(cmd) {
+        a.run(cmd)
+        return true
+    }
+    // The number pad follows the main keys.
+    let same: u32 = if k >= 0x60 && k <= 0x69 { k - 0x30 } else { match k { 0x6B => 0xBB, 0x6D => 0xBD, _ => 0 } }
+    if same != 0 { if a.keys.lookup(code - k + same) is .Some(cmd) {
+        a.run(cmd)
+        return true
+    } }
+    if k == 0x79 {
+        a.open_title(0)
+        return true
+    }
+    if k == 0x5D {
+        let v = a.context()
+        let b = a.l.image
+        a.open_menu(move v, b.x + b.w / 2.0, b.y + b.h / 3.0, -1)
+        return true
+    }
+    false
+}
+fn App.press_focus(mut a: App) needs { Ui } {
+    let f = a.focus
+    if f is .Seek | .Volume | .Slide(_) { return }
+    a.activate(f)
+}
+fn App.escape(mut a: App) needs { Ui } {
+    a.dirty = true
+    if a.kbd {
+        a.kbd = false
+        a.focus = .Nothing
+    } else if a.slideshow { a.run(.Slideshow) } else if a.fullscreen { a.outer.push(.Run(.Fullscreen)) } else if a.compare { a.run(.Compare) } else if a.borderless { a.run(.Borderless) } else if a.set.on("escape_exits") { a.outer.push(.Close) }
+}
+fn App.capture(mut a: App, k: u32, code: u32) needs { Ui } {
+    let i = a.capture_key.to_u64()
+    a.capture_key = -1
+    a.dirty = true
+    if k == 27 { return }
+    let text = if k == 0x2E && code == k { "" } else { key_name(code) }
+    if text.len() == 0 && k != 0x2E {
+        a.say("Diese Taste lässt sich nicht belegen")
+        return
+    }
+    let id = COMMANDS[i].id.clone()
+    // A shortcut belongs to one command only.
+    if text.len() > 0 { for c in COMMANDS {
+        if c.id == id { continue }
+        let left = ""
+        let hit = false
+        for part in a.set.keys_of(c).split(",") {
+            let t = part.trim()
+            if t == text { hit = true } else if t.len() > 0 {
+                if left.len() > 0 { left.push(", ") }
+                left.push(t)
+            }
+        }
+        if hit { a.set_keys(c.id.clone(), left) }
+    } }
+    a.set_keys(id, text)
+    a.keys = a.set.key_map()
+}
+fn App.set_keys(mut a: App, id: str, text: str) {
+    a.set.changed = true
+    for i in 0..a.set.keys.len() { if a.set.keys[i].0 == id {
+        a.set.keys[i].1 = text.clone()
+        return
+    } }
+    a.set.keys.push((id.clone(), text.clone()))
+}
+fn App.dialog_key(mut a: App, k: u32, ctrl: bool, shift: bool) -> bool needs { Ui } {
+    a.dirty = true
+    if k == 27 {
+        a.dlg = .Closed
+        a.kbd = false
+        return true
+    }
+    if k == 9 {
+        a.move_focus(if shift { -1 } else { 1 })
+        return true
+    }
+    if a.kbd && !(a.focus is .Nothing) && (k == 13 || k == 32) {
+        a.press_focus()
+        return true
+    }
+    if a.kbd { if a.focus is .Slide(i) { if k == 0x25 || k == 0x27 {
+        if a.set.list[i.to_u64()].kind is .Range(_, _, step, _) {
+            let v = a.set.list[i.to_u64()].value + if k == 0x27 { step } else { - step }
+            a.put(i, v)
+        }
+        return true
+    } } }
+    if a.dlg is .Settings {
+        if k == 0x21 { a.scroll -= a.u(400.0) } else if k == 0x22 { a.scroll += a.u(400.0) } else if k == 0x26 { a.scroll -= a.u(50.0) } else if k == 0x28 { a.scroll += a.u(50.0) }
+        return true
+    }
+    if k == 13 {
+        a.press_button(if a.dlg is .Rename | .Delete { 1 } else { 0 })
+        return true
+    }
+    if a.dlg is .Rename {
+        if ctrl && (k == 67 || k == 88) {
+            a.outer.push(.Copy(a.field.selected()))
+            if k == 88 { a.field.insert([]) }
+            return true
+        }
+        if ctrl && k == 86 {
+            a.outer.push(.Paste)
+            return true
+        }
+        let _ = a.field.key(k, ctrl, shift)
+    }
+    true
+}
+pub fn App.typed(mut a: App, c: u16) {
+    if a.dlg is .Rename && c >= 32 && c != 127 {
+        a.field.insert([c])
+        a.dirty = true
+    }
+}
+fn App.menu_key(mut a: App, k: u32) -> bool needs { Ui } {
+    a.dirty = true
+    let title = -1i32
+    let hot = -1i32
+    let open = -1i32
+    let sub_hot = -1i32
+    let n: i32 = 0
+    let deeper = false
+    if a.popup is .Some(p) {
+        title = p.title
+        hot = p.hot
+        open = p.open
+        sub_hot = p.sub_hot
+        n = if p.sub_hot >= 0 { p.items[p.open.to_u64()].sub.len().to_i32() } else { p.items.len().to_i32() }
+        if p.hot >= 0 { deeper = p.items[p.hot.to_u64()].sub.len() > 0 && p.items[p.hot.to_u64()].on }
+    }
+    let inner = open >= 0 && sub_hot >= 0
+    if k == 27 { if inner { a.open_sub(-1) } else { a.popup = .None } } else if k == 13 || k == 32 {
+        if inner { a.choose_item(1, sub_hot.to_u32()) } else if hot >= 0 { a.choose_item(0, hot.to_u32()) }
+    } else if k == 0x26 || k == 0x28 {
+        let by: i32 = if k == 0x28 { 1 } else { -1 }
+        let i = if inner { sub_hot } else { hot }
+        for _ in 0..n {
+            i = if i < 0 { if by > 0 { 0i32 } else { n - 1 } } else { (i + by + n) % n }
+            if a.selectable(inner, open, i) { break }
+        }
+        if inner { a.hover_item(1, i.to_u32()) } else {
+            let p = a.popup.take()
+            if p is .Some(q) { a.popup = .Some(Popup { items: move q.items, b: q.b, title: q.title, hot: i }) }
+        }
+    } else if k == 0x27 && !inner && deeper {
+        a.open_sub(hot)
+        a.hover_item(1, 0)
+    } else if k == 0x25 && inner { a.open_sub(open) } else if (k == 0x25 || k == 0x27) && title >= 0 {
+        a.open_title(((title + if k == 0x27 { 1i32 } else { 4i32 }) % 5).to_u32())
+    } else if k == 0x79 { a.popup = .None }
+    true
+}
+fn App.selectable(a: App, inner: bool, open: i32, i: i32) -> bool {
+    if a.popup is .Some(p) {
+        let n = i.to_u64()
+        return if inner { !p.items[open.to_u64()].sub[n].sep && p.items[open.to_u64()].sub[n].on } else { !p.items[n].sep && p.items[n].on }
+    }
+    false
+}

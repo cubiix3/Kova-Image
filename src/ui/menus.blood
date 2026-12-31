@@ -1,0 +1,156 @@
+namespace kova.ui
+
+fn App.entry(a: App, c: Cmd, on: bool) -> Item { Item { label: cmd_name(c), act: .Run(c), keys: a.set.key_text(c), on } }
+fn App.tick(a: App, c: Cmd, on: bool, check: bool) -> Item { Item { label: cmd_name(c), act: .Run(c), keys: a.set.key_text(c), on, check } }
+fn line() -> Item { Item { label: "", sep: true } }
+/// All choices of a setting as a submenu.
+fn App.choices(a: App, key: str, label: str) -> Item {
+    let i = a.set.index(key)
+    let v: Vec<Item> = []
+    if a.set.list[i].kind is .Pick(l) {
+        for j in 0..l.len() { v.push(Item { label: l[j].1.clone(), act: .Put(i.to_u32(), j.to_i32()), check: a.set.list[i].value == j.to_i32() }) }
+    }
+    Item { label: label.clone(), sub: move v }
+}
+fn App.toggle_item(a: App, key: str) -> Item {
+    let i = a.set.index(key)
+    Item { label: a.set.list[i].label.clone(), act: .Put(i.to_u32(), 1 - a.set.list[i].value), check: a.set.list[i].value != 0 }
+}
+
+pub fn App.menu(a: App, n: u32) -> Vec<Item> {
+    let i = a.cur()
+    let has = i < a.shots.len()
+    let pixels = has && a.shots[i].base != 0
+    let some = a.list.count > 0
+    let media = a.player.on
+    match n {
+        0 => {
+            let fav: Vec<Item> = []
+            for j in 0..a.favorites.len() { if j < 16 { fav.push(Item { label: name_of(a.favorites[j]), act: .Favorite(j.to_u32()) }) } }
+            [
+                a.entry(.Open, true), a.entry(.OpenFolder, true), a.entry(.Reload, a.want.path.len() > 0), line()
+                a.tick(.Favorite, has, a.is_favorite()), Item { label: "Favoriten", on: fav.len() > 0, sub: move fav }, line()
+                a.entry(.Rename, has), a.entry(.Delete, has), a.entry(.Undo, a.recycled.len() > 0), line()
+                a.entry(.CopyImage, pixels || a.player.frame), a.entry(.CopyFile, has), a.entry(.CopyPath, has), line()
+                a.entry(.Reveal, a.folder.len() > 0), a.entry(.OpenWith, has), line(), a.entry(.Exit, true)
+            ]
+        }
+        1 => [
+            a.tick(.Standard, true, a.view_mode == 0), a.tick(.Extended, true, a.view_mode == 1), a.tick(.Minimal, true, a.view_mode == 2), a.tick(.Developer, true, a.view_mode == 3), line()
+            a.tick(.Film, true, a.film), a.tick(.Info, true, a.side && a.tab == 0), a.tick(.Inspector, true, a.side && a.tab == 1), a.toggle_item("show_status"), line()
+            a.tick(.Fullscreen, true, a.fullscreen), a.tick(.Borderless, true, a.borderless), a.tick(.OnTop, true, a.on_top), line()
+            a.choices("alpha_back", "Transparenz"), a.choices("canvas", "Fläche um das Bild"), a.choices("upscale", "Vergrößern"), a.choices("downscale", "Verkleinern")
+        ]
+        2 => [
+            a.entry(.Prev, some), a.entry(.Next, some), a.entry(.First, some), a.entry(.Last, some), line()
+            a.entry(.ZoomIn, pixels || media), a.entry(.ZoomOut, pixels || media), a.tick(.Fit, has, a.fit == 0), a.tick(.FitWidth, has, a.fit == 1), a.tick(.FitHeight, has, a.fit == 2), a.tick(.Actual, has, a.fit == 3), line()
+            a.entry(.TurnRight, has), a.entry(.TurnLeft, has), a.tick(.FlipH, has, a.fh), a.tick(.FlipV, has, a.fv), line()
+            Item { label: "Farbkanal", on: pixels, sub: [a.tick(.Rgba, true, a.channel == 0), a.tick(.Rgb, true, a.channel == 1), a.tick(.Red, true, a.channel == 2), a.tick(.Green, true, a.channel == 3), a.tick(.Blue, true, a.channel == 4), a.tick(.Alpha, true, a.channel == 5), a.tick(.Normals, true, a.channel == 6)] }
+            Item { label: "Seite, Mip-Stufe und Ebene", on: pixels, sub: [a.entry(.PagePrev, true), a.entry(.PageNext, true), a.entry(.FacePrev, true), a.entry(.FaceNext, true)] }
+        ]
+        3 => [
+            a.tick(.Slideshow, some, a.slideshow), a.tick(.Compare, has, a.compare), a.tick(.Develop, has, a.want.develop == 1), a.entry(.Wallpaper, pixels), line()
+            Item { label: "Wiedergabe", on: media, sub: [a.entry(.Play, true), a.entry(.StepBack, true), a.entry(.StepOn, true), a.entry(.SeekBack, true), a.entry(.SeekOn, true), a.tick(.Loop, true, a.player.looping), a.entry(.Slower, true), a.entry(.Faster, true), a.tick(.Mute, true, a.set.on("muted"))] }
+            line(), a.choices("sort", "Sortieren nach"), a.toggle_item("sort_descending"), a.toggle_item("wrap"), line()
+            Item { label: "Bild-Cache leeren", act: .Run(.ClearCache) }, a.entry(.Settings, true)
+        ]
+        _ => [
+            a.entry(.Shortcuts, true), Item { label: "Dateizuordnung und Explorer", act: .Group(13) }, line(), Item { label: "Über Kova Image", act: .Run(.About) }
+        ]
+    }
+}
+pub fn App.context(a: App) -> Vec<Item> {
+    let i = a.cur()
+    let has = i < a.shots.len()
+    let pixels = has && a.shots[i].base != 0
+    let some = a.list.count > 0
+    [
+        a.entry(.Open, true), line()
+        a.entry(.Prev, some), a.entry(.Next, some), line()
+        a.entry(.Fit, has), a.entry(.Actual, has), a.entry(.TurnRight, has), a.entry(.Compare, has), line()
+        a.entry(.CopyImage, pixels || a.player.frame), a.entry(.CopyFile, has), a.entry(.CopyPath, has), line()
+        a.entry(.Rename, has), a.entry(.Delete, has), a.entry(.Reveal, has), a.entry(.OpenWith, has), a.entry(.Wallpaper, pixels), line()
+        a.tick(.Info, true, a.side), a.tick(.Film, true, a.film), a.tick(.Fullscreen, true, a.fullscreen), a.entry(.Settings, true)
+    ]
+}
+
+fn App.menu_size(mut a: App, items: [Item]) -> (f32, f32) needs { Ui } {
+    let w = a.u(180.0)
+    let h = a.u(10.0)
+    for i in items {
+        if i.sep {
+            h += a.u(9.0)
+            continue
+        }
+        let n = a.g.measure(i.label, T13) + a.g.measure(i.keys, T13) + a.u(100.0)
+        if n > w { w = n }
+        h += a.u(31.0)
+    }
+    (w.ceil(), h)
+}
+pub fn App.open_menu(mut a: App, move items: Vec<Item>, x: f32, y: f32, title: i32) needs { Ui } {
+    let (w, h) = a.menu_size(items)
+    let px = if x + w > a.w - a.u(4.0) { a.w - w - a.u(4.0) } else { x }
+    let py = if y + h > a.h - a.u(4.0) { a.h - h - a.u(4.0) } else { y }
+    a.popup = .Some(Popup { items: move items, b: at(limit(px, 0.0, a.w).round(), limit(py, 0.0, a.h).round(), w, h), title })
+    a.tip_on = false
+    a.dirty = true
+}
+pub fn App.open_title(mut a: App, n: u32) needs { Ui } {
+    let x: f32 = 0.0
+    for h in a.hits { if h.act == .Title(n) { x = h.b.x } }
+    let m = a.menu(n)
+    a.open_menu(move m, x, a.u(37.0), n.to_i32())
+}
+
+fn App.paint_items(mut a: App, items: [Item], b: Box4, level: u32, hot: i32) needs { Ui } {
+    a.g.round(b, a.u(6.0), POPUP)
+    a.g.border(b, a.u(6.0), BORDER, a.u(1.0))
+    let _ = a.area(b, .Panel, "", false)
+    let y = b.y + a.u(5.0)
+    for i in 0..items.len() {
+        if items[i].sep {
+            a.g.fill(at(b.x + a.u(10.0), y + a.u(4.0), b.w - a.u(20.0), a.u(1.0)), SEP_FILM)
+            y += a.u(9.0)
+            continue
+        }
+        let q = at(b.x + a.u(5.0), y, b.w - a.u(10.0), a.u(31.0))
+        y += a.u(31.0)
+        let on = items[i].on
+        let _ = a.area(q, .Item(level, i.to_u32()), "", false)
+        if on && hot == i.to_i32() { a.g.round(q, a.u(4.0), PRESS) }
+        let ink = if on { TEXT } else { OFF }
+        if items[i].check { a.g.icon(.Check, at(q.x, q.y, a.u(32.0), q.h), 14.0, if on { ACCENT } else { OFF }, 1.8) }
+        let _ = a.g.text(items[i].label, at(q.x + a.u(33.0), q.y, q.w - a.u(40.0), q.h), T13, ink)
+        if items[i].sub.len() > 0 { a.g.icon(.Right, at(q.r() - a.u(24.0), q.y, a.u(20.0), q.h), 11.0, ink, 1.5) } else {
+            let _ = a.g.text(items[i].keys, at(q.x, q.y, q.w - a.u(12.0), q.h), T13, OFF, .Right)
+        }
+    }
+}
+fn App.paint_popup(mut a: App) needs { Ui } {
+    let p = a.popup.take()
+    if p is .Some(q) {
+        a.paint_items(q.items, q.b, 0, q.hot)
+        if q.open >= 0 { a.paint_items(q.items[q.open.to_u64()].sub, q.sub, 1, q.sub_hot) }
+    }
+    a.popup = move p
+}
+/// Opens the submenu of the entry under the mouse or the keyboard.
+pub fn App.open_sub(mut a: App, i: i32) needs { Ui } {
+    let p = a.popup.take()
+    if p is .Some(q) {
+        let sub = at(0.0, 0.0, 0.0, 0.0)
+        let open = -1i32
+        if i >= 0 && q.items[i.to_u64()].on && q.items[i.to_u64()].sub.len() > 0 {
+            let (w, h) = a.menu_size(q.items[i.to_u64()].sub)
+            let y = q.b.y
+            for j in 0..i.to_u64() { y += if q.items[j].sep { a.u(9.0) } else { a.u(31.0) } }
+            let x = if q.b.r() + w > a.w { q.b.x - w + a.u(4.0) } else { q.b.r() - a.u(4.0) }
+            if y + h > a.h { y = a.h - h - a.u(4.0) }
+            sub = at(limit(x, 0.0, a.w).round(), limit(y, 0.0, a.h).round(), w, h)
+            open = i
+        }
+        a.popup = .Some(Popup { items: move q.items, b: q.b, title: q.title, hot: i, open, sub, sub_hot: -1 })
+    }
+    a.dirty = true
+}

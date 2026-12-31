@@ -1,0 +1,323 @@
+namespace kova.ui
+
+const WHOLE: u64 = 24_000_000
+
+/// Size of the shown picture in its own pixels.
+pub fn App.source(a: App) -> (f32, f32) {
+    let i = a.cur()
+    if a.player.on && a.player.vw > 0 && a.player.kind != 3 { return (a.player.vw.to_f32(), a.player.vh.to_f32()) }
+    if i >= a.shots.len() { return (0.0, 0.0) }
+    (a.shots[i].src_w.to_f32(), a.shots[i].src_h.to_f32())
+}
+fn App.turned(a: App) -> (f32, f32) {
+    let (w, h) = a.source()
+    if a.turn & 1 == 1 { (h, w) } else { (w, h) }
+}
+/// Where the picture may go: the whole canvas, or its half while comparing.
+pub fn App.stage(a: App) -> Box4 {
+    let b = a.l.image
+    if a.compare { return at(b.x + (b.w / 2.0).ceil(), b.y, (b.w / 2.0).floor(), b.h) }
+    b
+}
+/// Screen pixels per picture pixel.
+pub fn App.scale(a: App) -> f32 {
+    let (w, h) = a.turned()
+    if w <= 0.0 || h <= 0.0 { return 1.0 }
+    let b = a.stage()
+    let pad = if a.fullscreen || a.minimal { 0.0 } else { a.u(8.5) }
+    let sx = (b.w - 2.0 * pad) / w
+    let sy = (b.h - 2.0 * pad) / h
+    let z = match a.fit {
+        0 => if sx < sy { sx } else { sy }
+        1 => sx
+        2 => sy
+        3 => 1.0
+        _ => return a.zoom
+    }
+    if a.fit < 3 && z > 1.0 && !a.set.on("enlarge") && !(a.player.on && a.player.kind == 1 && a.fullscreen) { return 1.0 }
+    if z < 0.0005 { 0.0005 } else { z }
+}
+/// Box of the picture on screen, on whole pixels.
+pub fn App.placed(a: App) -> Box4 {
+    let (w, h) = a.turned()
+    let z = a.scale()
+    let b = a.stage()
+    let pw = (w * z).round()
+    let ph = (h * z).round()
+    let pw1 = if pw < 1.0 { 1.0 } else { pw }
+    let ph1 = if ph < 1.0 { 1.0 } else { ph }
+    at((b.x + (b.w - pw1) / 2.0 + a.px).round(), (b.y + (b.h - ph1) / 2.0 + a.py).round(), pw1, ph1)
+}
+/// Keeps the picture on the canvas.
+pub fn App.settle(mut a: App) {
+    let p = a.placed()
+    let b = a.stage()
+    let rx = if p.w > b.w { (p.w - b.w) / 2.0 } else { 0.0 }
+    let ry = if p.h > b.h { (p.h - b.h) / 2.0 } else { 0.0 }
+    a.px = limit(a.px, - rx, rx)
+    a.py = limit(a.py, - ry, ry)
+}
+pub fn limit(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+pub fn App.zoom_to(mut a: App, z: f32, x: f32, y: f32) {
+    let (w, h) = a.turned()
+    if w <= 0.0 { return }
+    let big = if w > h { w } else { h }
+    let z2 = limit(z, 8.0 / big, 64.0)
+    let old = a.scale()
+    let b = a.stage()
+    let cx = b.x + b.w / 2.0 + a.px
+    let cy = b.y + b.h / 2.0 + a.py
+    a.zoom = if z2 > 0.97 && z2 < 1.03 { 1.0 } else { z2 }
+    let q = a.zoom / old
+    a.fit = 4
+    a.px = x - (x - cx) * q - (b.x + b.w / 2.0)
+    a.py = y - (y - cy) * q - (b.y + b.h / 2.0)
+    a.settle()
+    a.dirty = true
+}
+pub fn App.zoom_step(mut a: App, steps: f32, x: f32, y: f32) {
+    let s = 1.0 + a.set.number("zoom_step").to_f32() / 100.0
+    a.zoom_to(a.scale() * s.pow(steps), x, y)
+}
+pub fn App.middle(a: App) -> (f32, f32) {
+    let b = a.stage()
+    (b.x + b.w / 2.0, b.y + b.h / 2.0)
+}
+
+/// Picture coordinates to screen for `turn` and the flips.
+fn App.matrix(a: App, p: Box4, w: f32, h: f32) -> kova.sys.Matrix {
+    let (ux, uy, vx, vy, ox, oy) = match a.turn & 3 {
+        0 => (1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+        1 => (0.0f32, 1.0f32, -1.0f32, 0.0f32, 1.0f32, 0.0f32)
+        2 => (-1.0f32, 0.0f32, 0.0f32, -1.0f32, 1.0f32, 1.0f32)
+        _ => (0.0f32, -1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+    let (ux1, vx1, ox1) = if a.fh { (- ux, - vx, 1.0 - ox) } else { (ux, vx, ox) }
+    let (uy1, vy1, oy1) = if a.fv { (- uy, - vy, 1.0 - oy) } else { (uy, vy, oy) }
+    kova.sys.Matrix { a: ux1 * p.w / w, b: uy1 * p.h / w, c: vx1 * p.w / h, d: vy1 * p.h / h, dx: p.x + ox1 * p.w, dy: p.y + oy1 * p.h }
+}
+/// The picture pixel under a screen position.
+pub fn App.pixel_at(a: App, x: f32, y: f32) -> Option<(u32, u32)> {
+    let (w, h) = a.source()
+    let p = a.placed()
+    if w <= 0.0 || !p.has(x, y) || !a.stage().has(x, y) { return .None }
+    let m = a.matrix(p, w, h)
+    let det = m.a * m.d - m.b * m.c
+    if det == 0.0 { return .None }
+    let fx = x + 0.5 - m.dx
+    let fy = y + 0.5 - m.dy
+    let ix = ((m.d * fx - m.c * fy) / det).floor()
+    let iy = ((m.a * fy - m.b * fx) / det).floor()
+    .Some((limit(ix, 0.0, w - 1.0).to_u32(), limit(iy, 0.0, h - 1.0).to_u32()))
+}
+/// BGRA of a pixel of the original. `.None` when only a reduced decode is there.
+pub fn App.color_at(a: App, x: u32, y: u32) -> Option<u32> needs { std.Unsafe } {
+    let i = a.cur()
+    if i >= a.shots.len() || a.shots[i].base == 0 { return .None }
+    let w = a.shots[i].w
+    let h = a.shots[i].h
+    if w == a.shots[i].src_w && h == a.shots[i].src_h {
+        if x >= w || y >= h { return .None }
+        return .Some(kova.sys.rd32(a.shots[i].base, (y.to_u64() * w.to_u64() + x.to_u64()) * 4))
+    }
+    .None
+}
+
+/// Uploads the part of the shot this zoom needs, unless the card already has it.
+fn App.upload(mut a: App, mut p: Pane, i: u64, z: f32, seen: (f32, f32, f32, f32)) needs { Ui } {
+    let base = a.shots[i].base
+    let w = a.shots[i].w
+    let h = a.shots[i].h
+    let t = z * a.shots[i].src_w.to_f32() / w.to_f32()
+    let level: u32 = 0
+    while t <= 0.5 && (w > 256 || h > 256) {
+        base += w.to_u64() * h.to_u64() * 4
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+        t = t * 2.0
+        level += 1
+    }
+    let x: u32 = 0
+    let y: u32 = 0
+    let rw = w
+    let rh = h
+    let whole = w.to_u64() * h.to_u64() <= WHOLE && w <= 16384 && h <= 16384
+    let (sx, sy, sw, sh) = seen
+    if !whole {
+        let x0 = limit(sx * w.to_f32() - 2.0, 0.0, w.to_f32() - 1.0).to_u32()
+        let y0 = limit(sy * h.to_f32() - 2.0, 0.0, h.to_f32() - 1.0).to_u32()
+        let x1 = limit((sx + sw) * w.to_f32() + 2.0, 1.0, w.to_f32()).to_u32()
+        let y1 = limit((sy + sh) * h.to_f32() + 2.0, 1.0, h.to_f32()).to_u32()
+        if p.bmp != 0 && p.of == a.shots[i].id && p.level == level && p.mode == a.channel && x0 >= p.x && y0 >= p.y && x1 <= p.x + p.w && y1 <= p.y + p.h { return }
+        // A margin saves uploads while the user drags.
+        let mx = (x1 - x0) / 3
+        let my = (y1 - y0) / 3
+        x = x0.saturating_sub(mx)
+        y = y0.saturating_sub(my)
+        rw = (if x1 + mx < w { x1 + mx } else { w }) - x
+        rh = (if y1 + my < h { y1 + my } else { h }) - y
+    } else if p.bmp != 0 && p.of == a.shots[i].id && p.level == level && p.mode == a.channel { return }
+    let from = base + (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+    let opaque = (a.shots[i].opaque && a.channel < 2) || a.channel == 1
+    let bmp: u64 = 0
+    if a.shots[i].opaque && a.channel < 2 {
+        bmp = a.g.bitmap(from, w * 4, rw, rh, true)
+    } else {
+        let n = rw.to_u64()
+        let tmp = kova.sys.Win.valloc(0, n * rh.to_u64() * 4, 0x3000, 4)
+        if tmp == 0 { return }
+        for r in 0..rh.to_u64() {
+            let s = from + r * w.to_u64() * 4
+            let d = tmp + r * n * 4
+            if a.channel == 6 { kova.image.Kern.normal(s, n * 4, d, n * 4) } else { kova.image.Kern.show(s, n, d, n, a.channel) }
+        }
+        bmp = a.g.bitmap(tmp, rw * 4, rw, rh, opaque || a.channel > 1)
+        let _ = kova.sys.Win.vfree(tmp, 0, 0x8000)
+    }
+    if bmp == 0 { return }
+    kova.sys.release(mut p.bmp)
+    p.bmp = bmp
+    p.of = a.shots[i].id
+    p.level = level
+    p.mode = a.channel
+    p.x = x
+    p.y = y
+    p.w = rw
+    p.h = rh
+    p.lw = w
+    p.lh = h
+}
+
+fn App.back_color(a: App) -> u32 {
+    match a.set.word("alpha_back") {
+        "black" => 0
+        "white" => 0xFFFFFF
+        "gray" => 0x808080
+        "custom" => (a.set.get("custom_r").to_u32() << 16) | (a.set.get("custom_g").to_u32() << 8) | a.set.get("custom_b").to_u32()
+        _ => CANVAS
+    }
+}
+pub fn App.canvas_color(a: App) -> u32 {
+    match a.set.word("canvas") { "black" => 0, "gray" => 0x3A3C40, "light" => 0xE4E6EA, "dark" => CANVAS, _ => if a.light { flip(CANVAS) } else { CANVAS } }
+}
+
+/// Draws the shot of `p` into the canvas `b`.
+fn App.picture(mut a: App, mut p: Pane, b: Box4, dx: f32) needs { Ui } {
+    let i = a.shot_at(p.shot)
+    if i >= a.shots.len() || a.shots[i].base == 0 { return }
+    let sw = a.shots[i].src_w.to_f32()
+    let sh = a.shots[i].src_h.to_f32()
+    let q = a.placed()
+    let (mw, mh) = a.source()
+    // While comparing, both pictures share the frame of the current one.
+    let place = at(q.x + dx, q.y, q.w, q.h)
+    if mw != sw || mh != sh {
+        let (tw, th) = if a.turn & 1 == 1 { (sh, sw) } else { (sw, sh) }
+        let s = if q.w / tw < q.h / th { q.w / tw } else { q.h / th }
+        place = at((q.x + dx + (q.w - tw * s) / 2.0).round(), (q.y + (q.h - th * s) / 2.0).round(), (tw * s).round(), (th * s).round())
+    }
+    let m = a.matrix(place, sw, sh)
+    let z = (if a.turn & 1 == 1 { place.w / sh } else { place.w / sw })
+    // Visible part in picture fractions.
+    let seen = (0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    let det = m.a * m.d - m.b * m.c
+    if det != 0.0 {
+        let (x0, y0) = back(m, det, if place.x > b.x { place.x } else { b.x }, if place.y > b.y { place.y } else { b.y })
+        let (x1, y1) = back(m, det, if place.r() < b.r() { place.r() } else { b.r() }, if place.b() < b.b() { place.b() } else { b.b() })
+        let l = if x0 < x1 { x0 } else { x1 }
+        let t = if y0 < y1 { y0 } else { y1 }
+        seen = (l / sw, t / sh, (x1 - x0).abs() / sw, (y1 - y0).abs() / sh)
+    }
+    a.upload(mut p, i, z, seen)
+    if p.bmp == 0 { return }
+    if !a.shots[i].opaque && a.channel == 0 { a.behind(place) }
+    let kx = sw / p.lw.to_f32()
+    let ky = sh / p.lh.to_f32()
+    let mode = a.filter(z * kx, a.shots[i].texture is .Some(_))
+    a.g.transform(m)
+    a.g.image(p.bmp, at(p.x.to_f32() * kx, p.y.to_f32() * ky, p.w.to_f32() * kx, p.h.to_f32() * ky), at(0.0, 0.0, p.w.to_f32(), p.h.to_f32()), mode)
+    a.g.transform(IDENTITY)
+}
+fn back(m: kova.sys.Matrix, det: f32, x: f32, y: f32) -> (f32, f32) {
+    let fx = x - m.dx
+    let fy = y - m.dy
+    ((m.d * fx - m.c * fy) / det, (m.a * fy - m.b * fx) / det)
+}
+fn App.behind(mut a: App, b: Box4) needs { Ui } {
+    let w = a.set.word("alpha_back")
+    if w == "checker" { a.g.checkers(b, a.set.word("canvas") == "light") } else if w != "dark" { a.g.fill(b, a.back_color()) }
+}
+/// Interpolation for `s` screen pixels per texture pixel.
+fn App.filter(a: App, s: f32, texture: bool) -> u32 {
+    if s > 0.999 && s < 1.001 { return 0 }
+    if s > 1.0 {
+        if texture && a.set.on("texture_pixels") { return 0 }
+        return match a.set.word("upscale") {
+            "nearest" => 0
+            "linear" => 1
+            "cubic" => 2
+            _ => if s >= 3.0 { 0 } else { 5 }
+        }
+    }
+    match a.set.word("downscale") { "nearest" => 0, "linear" => 1, "cubic" => 2, _ => 5 }
+}
+
+pub fn App.draw_canvas(mut a: App) needs { Ui } {
+    let b = a.l.image
+    a.g.fill(b, a.canvas_color())
+    a.g.clip(b)
+    if a.player.on && a.player.frame && a.player.bmp != 0 {
+        let (w, h) = a.source()
+        let p = a.placed()
+        if a.player.kind == 3 && a.channel == 0 { a.behind(p) }
+        a.g.transform(a.matrix(p, w, h))
+        a.g.image(a.player.bmp, at(0.0, 0.0, w, h), at(0.0, 0.0, a.player.pw.to_f32(), a.player.ph.to_f32()), a.filter(p.w / a.player.pw.to_f32(), false))
+        a.g.transform(IDENTITY)
+        a.g.unclip()
+        return
+    }
+    if a.compare {
+        let half = (b.w / 2.0).ceil()
+        let left = at(b.x, b.y, half, b.h)
+        a.g.clip(left)
+        let p = move a.pin
+        a.pin = Pane {}
+        a.picture(mut p, left, - half)
+        a.pin = move p
+        a.g.unclip()
+        a.g.clip(at(b.x + half, b.y, b.w - half, b.h))
+    }
+    let p = move a.main
+    a.main = Pane { shot: p.shot }
+    a.picture(mut p, a.stage(), 0.0)
+    a.main = move p
+    if a.compare {
+        a.g.unclip()
+        a.g.fill(at(b.x + (b.w / 2.0).ceil() - 1.0, b.y, 2.0, b.h), BORDER)
+        a.badge(b.x + a.u(12.0), "A")
+        a.badge(b.x + (b.w / 2.0).ceil() + a.u(12.0), "B")
+    }
+    a.g.unclip()
+}
+fn App.badge(mut a: App, x: f32, s: str) needs { Ui } {
+    let b = at(x, a.l.image.y + a.u(12.0), a.u(28.0), a.u(28.0))
+    a.g.round(b, a.u(4.0), 0x000000, 0.6)
+    let _ = a.g.text(s, b, TB, TEXT, .Center)
+}
+
+/// Counts of the 256 values per channel. Runs after the picture is on screen.
+pub fn App.histogram(mut a: App) needs { Ui } {
+    let i = a.cur()
+    if i >= a.shots.len() || a.shots[i].base == 0 || a.shots[i].hist.len() > 0 { return }
+    let n = a.shots[i].w.to_u64() * a.shots[i].h.to_u64()
+    let step = n / 1_000_000 + 1
+    // An even step would sample the same columns of most pictures again and again.
+    if step > 1 && step % 2 == 0 { step += 1 }
+    let v: Vec<u32> = []
+    for _ in 0..1024 { v.push(0) }
+    kova.image.Kern.hist(a.shots[i].base, n * 4, kova.sys.Win.addr32(v, 0, 0), 1024, step.to_u32())
+    kova.sys.hold(v)
+    a.shots[i].hist = move v
+    a.dirty = true
+}

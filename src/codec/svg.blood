@@ -1,0 +1,152 @@
+namespace kova.codec
+
+@derive(Copy) @repr(C) pub struct SvgSize { w: f32, h: f32 }
+@derive(Copy) @repr(C) pub struct SvgTurn { a: f32, b: f32, c: f32, d: f32, e: f32, f: f32 }
+
+pub extern service Resvg {
+    fn options() -> u64 = "resvg_options_create"
+    fn drop_options(o: u64) = "resvg_options_destroy"
+    fn fonts(o: u64) = "resvg_options_load_system_fonts"
+    fn parse(d: u64, n: u64, o: u64, mut tree: u64) -> i32 = "resvg_parse_tree_from_data"
+    fn size(t: u64) -> SvgSize = "resvg_get_image_size"
+    fn render(t: u64, move m: SvgTurn, w: u32, h: u32, out: u64) = "resvg_render"
+    fn drop_tree(t: u64) = "resvg_tree_destroy"
+}
+const SVG_MAX_BYTES: u64 = 268_435_456
+
+pub fn svg(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Resvg, Deflate } fails { DecodeError } {
+    p.decoder = "resvg"
+    p.format = "SVG"
+    p.space = "sRGB"
+    let packed = u8at(d, 0) == 0x1F && u8at(d, 1) == 0x8B
+    let s = if packed { inflate(d, .Gzip, 0, SVG_MAX_BYTES) } else { copy_of(d) }
+    if s.len() == 0 { fail bad("Die SVGZ-Datei ist beschädigt") }
+    s = svg_utf8(move s)
+    let blocked = seal(mut s)
+    let entities = seek(s, 0, s.len(), "<!ENTITY") is .Some(_)
+    if entities {
+        let n: u64 = 0
+        for c in s { if c == '&' { n += 1 } }
+        if n > 100_000 { fail DecodeError { kind: .Limit, what: "Die SVG-Datei benutzt zu viele Platzhalter" } }
+    }
+    let o = Resvg.options()
+    if o == 0 { fail DecodeError { kind: .Decoder, what: "resvg lässt sich nicht starten" } }
+    defer Resvg.drop_options(o)
+    if seek(s, 0, s.len(), "<text") is .Some(_) || seek(s, 0, s.len(), ":text") is .Some(_) { Resvg.fonts(o) }
+    let t: u64 = 0
+    let rc = Resvg.parse(addr(s), s.len(), o, mut t)
+    kova.sys.hold(s)
+    if rc != 0 || t == 0 {
+        fail bad(match rc { 1 => "Die SVG-Datei ist nicht als UTF-8 lesbar", 4 => "SVG mit zu vielen Elementen", 5 => "SVG ohne gültige Größe", _ => "Die SVG-Datei ist kein gültiges XML" })
+    }
+    defer Resvg.drop_tree(t)
+    let z = Resvg.size(t)
+    let long = if z.w > z.h { z.w } else { z.h }
+    if !(long > 0.0) || !long.is_finite() { fail bad("SVG ohne gültige Größe") }
+    // Vectors have no pixels of their own: small drawings get enough of them for a large screen.
+    let full = if long < 2048.0 { 2048.0f32 } else if long > 16384.0 { 16384.0 } else { long }
+    let goal = if want.side > 0 && want.side.to_f32() < full { want.side.to_f32() } else { full }
+    let k = goal / long
+    let w = max32((z.w * k).round().to_u32(), 1)
+    let h = max32((z.h * k).round().to_u32(), 1)
+    let all = full / long
+    p.src_w = max32((z.w * all).round().to_u32(), 1)
+    p.src_h = max32((z.h * all).round().to_u32(), 1)
+    p.reduced = goal < full
+    p.may_alpha = true
+    p.premultiplied = true
+    p.variant = "Vektorgrafik${if packed { ", komprimiert" } else { "" }}"
+    p.fact("Nenngröße", "${short_number(z.w.to_f64(), 2, ",")} x ${short_number(z.h.to_f64(), 2, ",")}")
+    let at = p.alloc(w, h, .Rgba8Direct, want)?
+    Resvg.render(t, SvgTurn { a: w.to_f32() / z.w, b: 0.0, c: 0.0, d: h.to_f32() / z.h, e: 0.0, f: 0.0 }, w, h, at)
+    if blocked > 0 { p.note("$blocked Verweise auf andere Dateien oder Adressen werden nicht geladen") }
+}
+
+/// resvg reads UTF-8 only. UTF-16 is converted, anything else that is not UTF-8 counts as Latin-1.
+fn svg_utf8(move s: Vec<u8>) -> Vec<u8> {
+    let big = u8at(s, 0) == 0xFE && u8at(s, 1) == 0xFF
+    if big || (u8at(s, 0) == 0xFF && u8at(s, 1) == 0xFE) {
+        let v: Vec<u16> = []
+        for i in 1..s.len() / 2 { v.push(u16of(s, i * 2, big).to_u16()) }
+        return copy_of(std.bytes.of_str(std.utf16.utf16_to_utf8_lossy(v)))
+    }
+    let valid = true
+    let _ = std.text.from_utf8_slice(s) catch { _ => {
+        valid = false
+        ""
+    } }
+    if valid { return s }
+    let v = Vec.with_capacity<u8>(s.len() + s.len() / 8)
+    for c in s {
+        if c < 128 { v.push(c) } else {
+            v.push(0xC0 | (c >> 6))
+            v.push(0x80 | (c & 63))
+        }
+    }
+    v
+}
+
+/// Blanks every reference that leads out of the document and every entity that could hide one or
+/// multiply others. The renderer would open such paths, network shares included. Returns how many went.
+fn seal(mut s: [u8]) -> u64 {
+    let n: u64 = 0
+    let len = s.len()
+    let i: u64 = 0
+    while i + 4 < len {
+        if s[i] == '<' && tag(s, i, "<!ENTITY") {
+            let q = i
+            while q < len && s[q] != '"' && s[q] != '\'' && s[q] != '>' { q += 1 }
+            if q < len && s[q] != '>' {
+                let mark = s[q]
+                let end = q + 1
+                let risky = false
+                while end < len && s[end] != mark {
+                    if s[end] == '<' || s[end] == '&' || s[end] == '%' { risky = true }
+                    end += 1
+                }
+                if risky || end - q > 256 { for k in q + 1..end { s[k] = ' ' } }
+            }
+            i = q + 1
+            continue
+        }
+        if !(s[i] == 'h' && s[i + 1] == 'r' && s[i + 2] == 'e' && s[i + 3] == 'f') {
+            i += 1
+            continue
+        }
+        let q = i + 4
+        i = q
+        while q < len && gap(s[q]) { q += 1 }
+        if q >= len || s[q] != '=' { continue }
+        q += 1
+        while q < len && gap(s[q]) { q += 1 }
+        if q >= len || (s[q] != '"' && s[q] != '\'') { continue }
+        let mark = s[q]
+        let from = q + 1
+        while from < len && gap(s[from]) { from += 1 }
+        let end = from
+        while end < len && s[end] != mark { end += 1 }
+        let own = from < len && (s[from] == '#' || (tag(s, from, "data:") && end - from > 5))
+        if !own && end > from {
+            // Links on text and shapes are harmless, but nobody can click them here either.
+            for k in from..end { s[k] = ' ' }
+            n += 1
+        }
+        i = end
+    }
+    n
+}
+
+test "references out of an svg are removed" {
+    let s = copy_of(b"<svg><image xlink:href=\"file:///C:/a.png\"/><use href = '#a'/><image href='data:image/png;base64,AA'/></svg>")
+    assert seal(mut s) == 1
+    assert seek(s, 0, s.len(), "file") is .None
+    assert seek(s, 0, s.len(), "#a") is .Some(_)
+    assert seek(s, 0, s.len(), "base64") is .Some(_)
+}
+test "entities that build markup or refer to others are emptied" {
+    let s = copy_of(b"<!DOCTYPE svg [<!ENTITY ns \"http://a\"><!ENTITY b \"&ns;&ns;\"><!ENTITY c \"<image hr&#101;f='x'/>\">]><svg/>")
+    let _ = seal(mut s)
+    assert seek(s, 0, s.len(), "http://a") is .Some(_)
+    assert seek(s, 0, s.len(), "&ns;") is .None
+    assert seek(s, 0, s.len(), "image") is .None
+}

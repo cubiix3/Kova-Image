@@ -1,0 +1,131 @@
+namespace kova.codec
+
+@derive(Copy) @repr(C) pub struct HeifError { code: i32, sub: i32, text: u64 }
+
+pub extern service HeifLib {
+    fn init(p: u64) -> HeifError = "heif_init"
+    fn context() -> u64 = "heif_context_alloc"
+    fn drop_context(c: u64) = "heif_context_free"
+    fn threads(c: u64, n: i32) = "heif_context_set_max_decoding_threads"
+    fn read(c: u64, d: u64, n: u64, opts: u64) -> HeifError = "heif_context_read_from_memory_without_copy"
+    fn count(c: u64) -> i32 = "heif_context_get_number_of_top_level_images"
+    fn list(c: u64, @ptr mut ids: [u32], n: i32) -> i32 = "heif_context_get_list_of_top_level_image_IDs"
+    fn primary_id(c: u64, mut id: u32) -> HeifError = "heif_context_get_primary_image_ID"
+    fn handle(c: u64, id: u32, mut h: u64) -> HeifError = "heif_context_get_image_handle"
+    fn drop_handle(h: u64) = "heif_image_handle_release"
+    fn width(h: u64) -> i32 = "heif_image_handle_get_width"
+    fn height(h: u64) -> i32 = "heif_image_handle_get_height"
+    fn bits(h: u64) -> i32 = "heif_image_handle_get_luma_bits_per_pixel"
+    fn alpha(h: u64) -> i32 = "heif_image_handle_has_alpha_channel"
+    fn premultiplied(h: u64) -> i32 = "heif_image_handle_is_premultiplied_alpha"
+    fn icc_size(h: u64) -> u64 = "heif_image_handle_get_raw_color_profile_size"
+    fn icc(h: u64, @ptr mut out: [u8]) -> HeifError = "heif_image_handle_get_raw_color_profile"
+    fn nclx(h: u64, mut out: u64) -> HeifError = "heif_image_handle_get_nclx_color_profile"
+    fn drop_nclx(p: u64) = "heif_nclx_color_profile_free"
+    fn light(h: u64, @ptr mut out: [u16]) -> i32 = "heif_image_handle_get_content_light_level"
+    fn meta_ids(h: u64, @ptr kind: [u8], @ptr mut ids: [u32], n: i32) -> i32 = "heif_image_handle_get_list_of_metadata_block_IDs"
+    fn meta_size(h: u64, id: u32) -> u64 = "heif_image_handle_get_metadata_size"
+    fn meta(h: u64, id: u32, @ptr mut out: [u8]) -> HeifError = "heif_image_handle_get_metadata"
+    fn options() -> u64 = "heif_decoding_options_alloc"
+    fn drop_options(o: u64) = "heif_decoding_options_free"
+    fn decode(h: u64, mut img: u64, space: i32, chroma: i32, opts: u64) -> HeifError = "heif_decode_image"
+    fn drop_image(i: u64) = "heif_image_release"
+    fn image_bits(i: u64, channel: i32) -> i32 = "heif_image_get_bits_per_pixel_range"
+    fn image_w(i: u64, channel: i32) -> i32 = "heif_image_get_width"
+    fn image_h(i: u64, channel: i32) -> i32 = "heif_image_get_height"
+    fn plane(i: u64, channel: i32, mut stride: i32) -> u64 = "heif_image_get_plane_readonly"
+}
+
+fn heif_check(e: HeifError) needs { kova.sys.Raw } fails { DecodeError } {
+    if e.code != 0 {
+        let text = "libheif: ${kova.sys.cstr_at(e.text, 200)}"
+        // 3 and 4 are unsupported file types and features.
+        fail if e.code == 3 || e.code == 4 { variant(text) } else { bad(text) }
+    }
+}
+
+pub fn heif(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, HeifLib, Cicp, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "libheif"
+    p.format = "HEIF"
+    let _ = HeifLib.init(0)
+    let c = HeifLib.context()
+    if c == 0 { fail DecodeError { kind: .Decoder, what: "libheif lässt sich nicht starten" } }
+    defer HeifLib.drop_context(c)
+    HeifLib.threads(c, want.threads.to_i32())
+    heif_check(HeifLib.read(c, addr(d), d.len(), 0))?
+    let n = least(HeifLib.count(c).to_u64(), 1000)
+    let ids: Vec<u32> = []
+    for _ in 0..n { ids.push(0) }
+    let _ = HeifLib.list(c, mut ids, n.to_i32())
+    let first: u32 = 0
+    heif_check(HeifLib.primary_id(c, mut first))?
+    let order: Vec<u32> = [first]
+    for id in ids { if id != first { order.push(id) } }
+    p.pages = order.len().to_u32()
+    p.page_word = "Bild"
+    let hd: u64 = 0
+    heif_check(HeifLib.handle(c, order[min32(want.page, p.pages - 1).to_u64()], mut hd))?
+    defer HeifLib.drop_handle(hd)
+    let w = HeifLib.width(hd).to_u32()
+    let h = HeifLib.height(hd).to_u32()
+    if pyramid_bytes(w, h) > want.budget { fail DecodeError { kind: .Limit, what: "Das Bild mit $w x $h Bildpunkten ist zu groß" } }
+    p.depth = HeifLib.bits(hd).to_u32()
+    p.may_alpha = HeifLib.alpha(hd) != 0
+    p.premultiplied = HeifLib.premultiplied(hd) != 0
+    p.space = "YCbCr"
+    p.variant = "${p.depth} Bit${if p.may_alpha { ", Alpha" } else { "" }}"
+    let size = HeifLib.icc_size(hd)
+    if size > 0 && size < 16_777_216 {
+        let icc = kova.sys.zeros(size)
+        if HeifLib.icc(hd, mut icc).code == 0 { p.icc = icc }
+    }
+    let nclx: u64 = 0
+    let transfer: u32 = 2
+    let primaries: u32 = 2
+    if p.icc.len() == 0 && HeifLib.nclx(hd, mut nclx).code == 0 && nclx != 0 {
+        primaries = kova.sys.rd32(nclx, 4)
+        transfer = kova.sys.rd32(nclx, 8)
+        HeifLib.drop_nclx(nclx)
+    }
+    let meta: Vec<u32> = [0]
+    if HeifLib.meta_ids(hd, b"Exif\0", mut meta, 1) == 1 {
+        let q = HeifLib.meta_size(hd, meta[0])
+        if q > 4 && q < 16_777_216 {
+            let e = kova.sys.zeros(q)
+            // Four bytes in front tell where the TIFF header starts.
+            if HeifLib.meta(hd, meta[0], mut e).code == 0 { p.exif = copy_of(clip(e, 4 + be32(e, 0).to_u64(), q)) }
+        }
+    }
+    let wide = is_hdr(transfer) || primaries == 9 || primaries == 11 || primaries == 12
+    let deep = p.depth > 8
+    let o = HeifLib.options()
+    defer HeifLib.drop_options(o)
+    // heif_decoding_options: no reduction to 8 bit, no strict mode.
+    kova.sys.wr8(o, 40, 0)
+    kova.sys.wr8(o, 41, 0)
+    let img: u64 = 0
+    heif_check(HeifLib.decode(hd, mut img, 1, if deep { 15 } else { 11 }, o))?
+    defer HeifLib.drop_image(img)
+    kova.sys.hold(d)
+    let line: i32 = 0
+    let src = HeifLib.plane(img, 10, mut line)
+    w = HeifLib.image_w(img, 10).to_u32()
+    h = HeifLib.image_h(img, 10).to_u32()
+    if src == 0 || line <= 0 { fail bad("libheif lieferte keine Bilddaten") }
+    let st = line.to_u64()
+    if deep || wide {
+        let at = p.alloc(w, h, .Rgba16, want)?
+        let bits = if deep { HeifLib.image_bits(img, 10).to_u64() } else { 8 }
+        let max = ((1u64 << least(bits, 16)) - 1).to_f32()
+        let r = plain(w, h, 4, if deep { .U16 } else { .U8 }, false, max, 8)
+        paint(at, p.stride, src, st * h.to_u64(), [], Rows { st, ..r }, want.threads)
+    } else {
+        let at = p.alloc(w, h, .Rgba8Direct, want)?
+        for y in 0..h.to_u64() { let _ = kova.sys.Win.memcpy(at + y * p.stride, src + y * st, p.stride) }
+    }
+    if wide {
+        let light: Vec<u16> = [0, 0]
+        let nits: f32 = if HeifLib.light(hd, mut light) != 0 { light[0].to_f32() } else { 0.0 }
+        apply_cicp(mut p, transfer, primaries, nits, want)?
+    }
+}

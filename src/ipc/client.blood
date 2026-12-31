@@ -1,0 +1,87 @@
+namespace kova.ipc
+
+/// UI side of one worker process.
+pub struct Worker {
+    process: u64 = 0
+    job: u64 = 0
+    section: u64 = 0
+    base: u64 = 0
+    ev_req: u64 = 0
+    ev_rep: u64 = 0
+    ev_ack: u64 = 0
+    /// Stamp of the job it works on, 0 when idle.
+    stamp: u32 = 0
+    since: u64 = 0
+}
+
+fn inheritable() -> kova.sys.SecurityAttributes { kova.sys.SecurityAttributes { len: 24, descriptor: 0, inherit: 1 } }
+
+/// Starts this executable again as a worker. It can neither outlive the UI nor use more than `limit` bytes.
+pub fn Worker.start(mut w: Worker, exe: [u16], limit: u64, low: bool) -> bool needs { kova.sys.Raw } {
+    w.section = kova.sys.Win.create_mapping_sa(0xFFFF_FFFF_FFFF_FFFF, inheritable(), 4, 0, SIZE.to_u32(), 0)
+    if w.section == 0 { return false }
+    w.base = kova.sys.Win.map_view(w.section, 6, 0, 0, 0)
+    if w.base == 0 { return false }
+    kova.sys.wr32(w.base, 0, MAGIC)
+    w.ev_req = kova.sys.Win.create_event_sa(inheritable(), 0, 0, 0)
+    w.ev_rep = kova.sys.Win.create_event_sa(inheritable(), 0, 0, 0)
+    w.ev_ack = kova.sys.Win.create_event_sa(inheritable(), 0, 0, 0)
+    let me: u64 = 0
+    let own = kova.sys.Win.current_process()
+    if kova.sys.Win.duplicate(own, own, own, mut me, 0x100000, 1, 0) == 0 { return false }
+    defer close_quiet(me)
+    let hs: Vec<u64> = [w.section, w.ev_req, w.ev_rep, w.ev_ack, me]
+    let size: u64 = 0
+    let _ = kova.sys.Win.attr_init(0, 1, 0, mut size)
+    let list = kova.sys.zeros(size)
+    let at = kova.sys.Win.addr8(list, 0, 0)
+    if kova.sys.Win.attr_init(at, 1, 0, mut size) == 0 { return false }
+    if kova.sys.Win.attr_update(at, 0, 0x20002, hs, 40, 0, 0) == 0 { return false }
+    let si = kova.sys.StartupInfoEx {
+        base: kova.sys.StartupInfo { cb: 112, reserved: 0, desktop: 0, title: 0, x: 0, y: 0, xs: 0, ys: 0, xc: 0, yc: 0, fill: 0, flags: 0, show: 0, cb2: 0, reserved2: 0, h_in: 0, h_out: 0, h_err: 0 }
+        attrs: at
+    }
+    let pi = kova.sys.ProcessInfo { process: 0, thread: 0, pid: 0, tid: 0 }
+    let cmd = kova.sys.wide("\"${kova.sys.from_wide(exe)}\" ${if low { "--worker" } else { "--player" }} ${hs[0]} ${hs[1]} ${hs[2]} ${hs[3]} ${hs[4]}")
+    let flags: u32 = 0x0008_0004 | 0x0800_0000 | if low { 0x4000u32 } else { 0u32 }
+    let ok = kova.sys.Win.create_process(0, cmd, 0, 0, 1, flags, 0, 0, si, mut pi)
+    keep(list)
+    keep(hs)
+    if ok == 0 { return false }
+    w.process = pi.process
+    w.job = kova.sys.Win.create_job(0, 0)
+    let info = kova.sys.zeros(144)
+    // KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION | PROCESS_MEMORY
+    info.put_u32_le(16, 0x2500)
+    info.put_u64_le(112, limit)
+    let _ = kova.sys.Win.set_job(w.job, 9, info, 144)
+    let _ = kova.sys.Win.assign_job(w.job, w.process)
+    let _ = kova.sys.Win.resume_thread(pi.thread)
+    close_quiet(pi.thread)
+    true
+}
+fn keep<T>(_v: T) {}
+fn close_quiet(h: u64) needs { kova.sys.Win } { if h != 0 { let _ = kova.sys.Win.close(h) } }
+
+pub fn Worker.alive(w: Worker) -> bool needs { kova.sys.Win } { w.process != 0 && kova.sys.Win.wait(w.process, 0) != 0 }
+
+pub fn Worker.stop(mut w: Worker) needs { kova.sys.Raw } {
+    if w.process != 0 { let _ = kova.sys.Win.terminate(w.process, 0) }
+    if w.base != 0 { let _ = kova.sys.Win.unmap_view(w.base) }
+    for h in [w.section, w.ev_req, w.ev_rep, w.ev_ack, w.process, w.job] { close_quiet(h) }
+    w = Worker {}
+}
+pub fn Worker.send(mut w: Worker, m: [u8], stamp: u32) -> bool needs { kova.sys.Raw } {
+    if w.base == 0 { return false }
+    kova.sys.wr32(w.base, 4, stamp)
+    if !post(w.base, w.ev_req, m) { return false }
+    w.stamp = stamp
+    w.since = kova.sys.Win.tick()
+    true
+}
+/// Moves a handle the worker created into this process.
+pub fn Worker.adopt(w: Worker, h: u64) -> u64 needs { kova.sys.Raw } {
+    let out: u64 = 0
+    if h == 0 || kova.sys.Win.duplicate(w.process, h, kova.sys.Win.current_process(), mut out, 0, 0, 3) == 0 { return 0 }
+    out
+}

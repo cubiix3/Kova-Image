@@ -1,0 +1,214 @@
+namespace kova.codec
+
+@derive(Copy) @repr(C) pub struct SpngHead { w: u32, h: u32, depth: u8, color: u8, comp: u8, filter: u8, interlace: u8 }
+
+pub extern service Spng {
+    fn new(flags: i32) -> u64 = "spng_ctx_new"
+    fn free(c: u64) = "spng_ctx_free"
+    fn buffer(c: u64, d: [u8]) -> i32 = "spng_set_png_buffer"
+    fn crc(c: u64, critical: i32, ancillary: i32) -> i32 = "spng_set_crc_action"
+    fn head(c: u64, mut h: SpngHead) -> i32 = "spng_get_ihdr"
+    fn decode(c: u64, out: u64, n: u64, fmt: i32, flags: i32) -> i32 = "spng_decode_image"
+    fn error(e: i32) -> u64 = "spng_strerror"
+}
+
+pub shareable extern service Unfilter {
+    fn rows(d: u64, dn: u64, row: u64, step: u64, y0: u32, y1: u32) = "kv_png_rows"
+}
+pub layer Pngs = { Spng, Deflate, Unfilter }
+
+/// The chunks that say something about the picture, and where its data is.
+struct PngParts {
+    data: Vec<(u64, u64)>, pal: Vec<u8>, clear: Vec<u8>, icc: Vec<u8>, exif: Vec<u8>, frames: u32, gamma: u32, srgb: bool, code: Vec<u8>, light: u32
+}
+fn png_parts(d: [u8]) -> PngParts needs { kova.sys.Raw, Deflate } {
+    let q = PngParts { data: [], pal: [], clear: [], icc: [], exif: [], frames: 1, gamma: 0, srgb: false, code: [], light: 0 }
+    let i: u64 = 8
+    while i + 12 <= d.len() {
+        let n = be32(d, i).to_u64()
+        let v = clip(d, i + 8, n)
+        if tag(d, i + 4, "IDAT") { q.data.push((i + 8, v.len())) }
+        else if tag(d, i + 4, "PLTE") { q.pal = copy_of(v) }
+        else if tag(d, i + 4, "tRNS") { q.clear = copy_of(v) }
+        else if tag(d, i + 4, "acTL") { q.frames = max32(be32(v, 0), 1) }
+        else if tag(d, i + 4, "gAMA") { q.gamma = be32(v, 0) }
+        else if tag(d, i + 4, "sRGB") { q.srgb = true }
+        else if tag(d, i + 4, "cICP") { q.code = copy_of(v) }
+        else if tag(d, i + 4, "mDCV") || tag(d, i + 4, "mDCv") { q.light = be32(v, 16) / 10000 }
+        else if tag(d, i + 4, "eXIf") { q.exif = copy_of(v) }
+        else if tag(d, i + 4, "iCCP") {
+            let at = std.bytes.find_byte(v, 0, least(v.len(), 80), 0)
+            q.icc = inflate(clip(v, at + 2, v.len()), .Zlib, 0, 33_554_432)
+        } else if tag(d, i + 4, "IEND") { break }
+        i += n + 12
+    }
+    q
+}
+
+pub fn png(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Pngs, Px, Cicp, std.tasks.Tasks } fails { DecodeError } {
+    p.format = "PNG"
+    let (w, h, depth, kind) = (be32(d, 16), be32(d, 20), u8at(d, 24), u8at(d, 25))
+    let n: u32 = match kind { 0 | 3 => 1, 2 => 3, 4 => 2, 6 => 4, _ => 0 }
+    if !tag(d, 12, "IHDR") || n == 0 || w == 0 || h == 0 || !(depth == 8 || depth == 16 && kind != 3 || (depth == 1 || depth == 2 || depth == 4) && (kind == 0 || kind == 3)) { fail bad("PNG: Der Dateikopf ist ungültig") }
+    let q = png_parts(d)
+    p.depth = depth
+    p.space = match kind { 0 => "Graustufen", 2 => "RGB", 3 => "Palette", 4 => "Graustufen mit Alpha", _ => "RGBA" }
+    p.variant = "$depth Bit ${p.space}${if u8at(d, 28) == 1 { ", Adam7" } else { "" }}"
+    p.may_alpha = kind >= 4 || q.clear.len() > 0
+    p.frames = q.frames
+    // Code points say more than a profile. 1 and 13 are what the screen shows anyway.
+    let coded = q.code.len() >= 4 && kind != 3 && !((q.code[1] == 1 || q.code[1] == 13) && q.code[0] == 1)
+    let deep = depth == 16 || coded
+    let quick = u8at(d, 28) == 0 && !(q.clear.len() > 0 && kind != 3)
+    if !quick || !png_quick(d, q, w, h, depth, kind, n, deep, want, mut p)? { png_careful(d, deep, want, mut p)? }
+    p.exif = q.exif
+    p.orient = exif(p.exif).orient
+    if coded { apply_cicp(mut p, q.code[1].to_u32(), q.code[0].to_u32(), q.light.to_f32(), want)? }
+    else if q.icc.len() > 0 { p.icc = q.icc }
+    else if !q.srgb && q.gamma > 0 && (q.gamma < 43000 || q.gamma > 48000) { p.gamma = 100000.0 / q.gamma.to_f32() }
+}
+
+/// The whole stream at once, then rows on several threads. False when anything about the data is unusual.
+fn png_quick(d: [u8], q: PngParts, w: u32, h: u32, depth: u32, kind: u32, n: u32, deep: bool, want: Want, mut p: Picture) -> bool needs { kova.sys.Raw, Pngs, Px, std.tasks.Tasks } fails { DecodeError } {
+    let row = (w.to_u64() * (n * depth).to_u64() + 7) / 8
+    let size = (row + 1) * h.to_u64()
+    let packed: u64 = 0
+    for c in q.data { packed += c.1 }
+    // Deflate can not shrink by more than 1032, so anything beyond is cut off or made up.
+    if packed == 0 || size / 1040 > packed || pyramid_bytes(w, h) > want.budget { return false }
+    let s: Vec<u8> = []
+    if q.data.len() > 1 {
+        s.reserve(packed)
+        for c in q.data { s.push_bytes(clip(d, c.0, c.1)) }
+    }
+    let v = kova.sys.zeros(size + 16)
+    let z = Deflate.new()
+    if z == 0 { return false }
+    defer Deflate.free(z)
+    let src = if q.data.len() > 1 { s[..] } else { clip(d, q.data[0].0, q.data[0].1) }
+    let got: u64 = 0
+    let rc = Deflate.zlib(z, addr(src), src.len(), mut v, size, mut got)
+    kova.sys.hold(s)
+    if rc != 0 || got != size { return false }
+    if want.stale() { fail DecodeError { kind: .Cancelled, what: "Abgebrochen" } }
+    p.decoder = "Kova PNG/libdeflate"
+    let out: u32 = if deep { 8 } else { 4 }
+    let pal: Vec<u32> = []
+    let r = Rows { op: .Index, w, h, st: row + 1, bits: depth, out }
+    if kind == 3 {
+        for i in 0..least(q.pal.len() / 3, 256) { pal.push((q.pal[i * 3].to_u32() << 16) | (q.pal[i * 3 + 1].to_u32() << 8) | q.pal[i * 3 + 2].to_u32() | (if i < q.clear.len() { q.clear[i].to_u32() << 24 } else { 0xFF00_0000 })) }
+    } else if deep { r = Rows { st: row + 1, ..plain(w, h, n, if depth == 16 { .U16 } else { .U8 }, true, if depth == 16 { 65535.0 } else { 255.0 }, 8) } }
+    else if depth < 8 { for i in 0..1u32 << depth { pal.push(0xFF00_0000 | (i * 255 / ((1 << depth) - 1) * 0x10101)) } }
+    else {
+        let alpha = if n % 2 == 0 { n - 1 } else { ABSENT }
+        r = Rows { op: .Bytes, step: n, a: if n > 2 { [0, 1, 2, alpha] } else { [0, 0, 0, alpha] }, ..r }
+    }
+    if deep && depth < 8 { return false }
+    let _ = p.alloc(w, h, if deep { .Rgba16 } else { .Bgra8 }, want)?
+    // Filters 0 and 1 do not look at the row above, so a thread can begin there.
+    let bands = if size < 262144 { 1u64 } else { want.threads * 2 }
+    let starts: Vec<u32> = [0]
+    for b in 1..bands {
+        let y = (h.to_u64() * b / bands).to_u32()
+        while y < h && v[y.to_u64() * (row + 1)] > 1 { y += 1 }
+        if y < h && y > starts[starts.len() - 1] { starts.push(y) }
+    }
+    starts.push(h)
+    let sa = addr(v)
+    let px = most((n * depth / 8).to_u64(), 1)
+    let ys = starts[..]
+    std.tasks.for_n_unordered(starts.len() - 1, want.threads) { i => Unfilter.rows(sa, size + 16, row, px, ys[i], ys[i + 1]) }
+    p.fill(v[1..], pal, r, want)
+    true
+}
+
+/// Everything else: interlaced, damaged, cut off or with a transparent key colour.
+fn png_careful(d: [u8], deep: bool, want: Want, mut p: Picture) needs { kova.sys.Raw, Spng } fails { DecodeError } {
+    p.decoder = "libspng"
+    let c = Spng.new(1)
+    if c == 0 { fail DecodeError { kind: .Decoder, what: "libspng lässt sich nicht starten" } }
+    defer Spng.free(c)
+    let _ = Spng.crc(c, 2, 2)
+    let _ = Spng.buffer(c, d)
+    let hd = SpngHead { w: 0, h: 0, depth: 0, color: 0, comp: 0, filter: 0, interlace: 0 }
+    let rc = Spng.head(c, mut hd)
+    if rc != 0 { fail bad("PNG: ${kova.sys.cstr_at(Spng.error(rc), 100)}") }
+    let at = p.alloc(hd.w, hd.h, if deep { .Rgba16 } else { .Rgba8Direct }, want)?
+    let rc2 = Spng.decode(c, at, p.stride * hd.h.to_u64(), if deep { 2 } else { 1 }, 1)
+    if rc2 != 0 {
+        // IDAT that ends early still shows every row that arrived.
+        if !(rc2 == - 1 || rc2 >= 61) { fail bad("PNG: ${kova.sys.cstr_at(Spng.error(rc2), 100)}") }
+        p.note("Datei ist beschädigt oder unvollständig: ${kova.sys.cstr_at(Spng.error(rc2), 100)}")
+        p.may_alpha = true
+    }
+}
+
+@inline fn apart(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { a.max(b).wrapping_sub(a.min(b)) }
+
+/// Undoes the filters of the rows `y0..y1` in place. 16 spare bytes follow the last row.
+@c_fn("kv_png_rows") @overflow(wrap)
+fn png_rows(mut d: [u8], row: u64, step: u64, y0: u32, y1: u32) {
+    let up = kova.sys.zeros(row + 32)
+    let now = kova.sys.zeros(row + 32)
+    for y in y0.to_u64()..y1.to_u64() {
+        let o = y * (row + 1) + 1
+        let kind = d[o - 1]
+        if kind == 0 || y == 0 && kind == 2 { continue }
+        if kind == 2 {
+            let i: u64 = 0
+            while i + 16 <= row {
+                std.simd.u8x16.load(d, o + i).wrapping_add(std.simd.u8x16.load(d, o + i - row - 1)).store(mut d, o + i)
+                i += 16
+            }
+            while i < row {
+                d[o + i] += d[o + i - row - 1]
+                i += 1
+            }
+            continue
+        }
+        if y > 0 && kind != 1 { let _ = std.slice.copy_bytes(mut up[0..row], d[o - row - 1..o - 1]) }
+        unfilter(d[o..o + row + 15], up, mut now, kind, step, row)
+        let _ = std.slice.copy_bytes(mut d[o..o + row], now[0..row])
+    }
+}
+/// `up` and `o` have 16 spare bytes behind the row.
+@overflow(wrap)
+fn unfilter(s: [u8], up: [u8], mut o: [u8], kind: u8, z: u64, row: u64) {
+    match kind {
+        1 => {
+            if z < 3 || z == 6 {
+                for i in 0..row { o[i] = s[i] + (if i >= z { o[i - z] } else { 0 }) }
+                return
+            }
+            let a = std.simd.u8x16.splat(0)
+            let i: u64 = 0
+            while i < row {
+                a = a.wrapping_add(std.simd.u8x16.load(s, i))
+                a.store(mut o, i)
+                i += z
+            }
+        }
+        3 => { for i in 0..row { o[i] = s[i] + (((if i >= z { o[i - z] } else { 0 }).to_u32() + up[i].to_u32()) / 2).to_u8() } }
+        4 => {
+            let a = std.simd.u8x16.splat(0)
+            let c = std.simd.u8x16.splat(0)
+            let i: u64 = 0
+            while i < row {
+                let b = std.simd.u8x16.load(up, i)
+                let pa = apart(b, c)
+                let pb = apart(a, c)
+                // The third distance is the sum when a and b lie on the same side of c, else the difference.
+                let between = a.min(b).max(c).min(a.max(b))
+                let pc = std.simd.u8x16.select(between == c, apart(pa, pb), pa.sat_add(pb))
+                let least_bc = pb.min(pc)
+                let bc = std.simd.u8x16.select(pb == least_bc, b, c)
+                let best = std.simd.u8x16.select(pa.min(least_bc) == pa, a, bc)
+                a = best.wrapping_add(std.simd.u8x16.load(s, i))
+                a.store(mut o, i)
+                c = b
+                i += z
+            }
+        }
+        _ => { let _ = std.slice.copy_bytes(mut o[0..row], s[0..row]) }
+    }
+}

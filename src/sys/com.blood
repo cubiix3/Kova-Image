@@ -1,0 +1,99 @@
+namespace kova.sys
+
+@derive(Copy) @repr(C) pub struct Pt { x: f32, y: f32 }
+@derive(Copy) @repr(C) pub struct SizeU { w: u32, h: u32 }
+@derive(Copy) @repr(C) pub struct RectF { l: f32, t: f32, r: f32, b: f32 }
+@derive(Copy) @repr(C) pub struct RectU { l: u32, t: u32, r: u32, b: u32 }
+@derive(Copy) @repr(C) pub struct RoundedRect { rect: RectF, rx: f32, ry: f32 }
+@derive(Copy) @repr(C) pub struct Ellipse { center: Pt, rx: f32, ry: f32 }
+@derive(Copy) @repr(C) pub struct Matrix { a: f32, b: f32, c: f32, d: f32, dx: f32, dy: f32 }
+@derive(Copy) @repr(C) pub struct Color { r: f32, g: f32, b: f32, a: f32 }
+@derive(Copy) @repr(C) pub struct SwapDesc { width: u32, height: u32, format: u32, stereo: i32, sample_count: u32, sample_quality: u32, usage: u32, count: u32, scaling: u32, effect: u32, alpha: u32, flags: u32 }
+@derive(Copy) @repr(C) pub struct BitmapProps { format: u32, alpha: u32, dpi_x: f32, dpi_y: f32, options: u32, pad: u32, ctx: u64 }
+@derive(Copy) @repr(C) pub struct BrushProps { ex: u32, ey: u32, interp: u32 }
+@derive(Copy) @repr(C) pub struct StrokeProps { start: u32, end: u32, dash: u32, join: u32, miter: f32, style: u32, offset: f32 }
+@derive(Copy) @repr(C) pub struct BezierSeg { p1: Pt, p2: Pt, p3: Pt }
+@derive(Copy) @repr(C) pub struct ArcSeg { point: Pt, size: Pt, rotation: f32, sweep: u32, large: u32 }
+@derive(Copy) @repr(C) pub struct TextMetrics { left: f32, top: f32, width: f32, width_ws: f32, height: f32, layout_w: f32, layout_h: f32, bidi: u32, lines: u32 }
+
+/// Calls through a COM method table. `slot` finds the function pointer.
+pub extern service Com {
+    @indirect fn qi(fp: u64, this: u64, @ptr iid: [u8], mut out: u64) -> i32
+    @indirect fn release(fp: u64, this: u64) -> u32
+    @indirect fn call(fp: u64, this: u64) -> i32
+    @indirect fn call_u(fp: u64, this: u64, a: u64) -> i32
+    @indirect fn call_u32(fp: u64, this: u64, a: u32) -> i32
+    @indirect fn call_uu(fp: u64, this: u64, a: u64, b: u64) -> i32
+    @indirect fn call_uuu(fp: u64, this: u64, a: u64, b: u64, c: u64) -> i32
+    @indirect fn call_uuuu(fp: u64, this: u64, a: u64, b: u64, c: u64, d: u64) -> i32
+    @indirect fn get(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn get_in(fp: u64, this: u64, a: u64, mut out: u64) -> i32
+    @indirect fn get_u32(fp: u64, this: u64, mut out: u32) -> i32
+    @indirect fn get_at(fp: u64, this: u64, i: u32, mut out: u64) -> i32
+    @indirect fn get_out(fp: u64, this: u64, mut out: u64)
+    @indirect fn get_buf(fp: u64, this: u64, @ptr mut out: [u8]) -> i32
+    @indirect fn get_iid(fp: u64, this: u64, @ptr iid: [u8], mut out: u64) -> i32
+    @indirect fn wide(fp: u64, this: u64, @ptr s: [u16]) -> i32
+    // DXGI
+    @indirect fn create_swap(fp: u64, this: u64, dev: u64, hwnd: u64, d: SwapDesc, fs: u64, output: u64, mut out: u64) -> i32
+    @indirect fn get_buffer(fp: u64, this: u64, i: u32, @ptr iid: [u8], mut out: u64) -> i32
+    @indirect fn present(fp: u64, this: u64, sync: u32, flags: u32) -> i32
+    @indirect fn resize_buffers(fp: u64, this: u64, n: u32, w: u32, h: u32, fmt: u32, flags: u32) -> i32
+    // Direct2D
+    @indirect fn create_dc(fp: u64, this: u64, opts: u32, mut out: u64) -> i32
+    @indirect fn bitmap_from_surface(fp: u64, this: u64, surf: u64, p: BitmapProps, mut out: u64) -> i32
+    @indirect fn create_bitmap(fp: u64, this: u64, move size: SizeU, data: u64, pitch: u32, p: BitmapProps, mut out: u64) -> i32
+    @indirect fn bitmap_copy(fp: u64, this: u64, r: RectU, data: u64, pitch: u32) -> i32
+    @indirect fn bitmap_brush(fp: u64, this: u64, bmp: u64, bp: BrushProps, p: u64, mut out: u64) -> i32
+    @indirect fn set(fp: u64, this: u64, v: u64)
+    @indirect fn set_u32(fp: u64, this: u64, v: u32)
+    @indirect fn begin(fp: u64, this: u64)
+    @indirect fn end_draw(fp: u64, this: u64, a: u64, b: u64) -> i32
+    @indirect fn clear(fp: u64, this: u64, c: Color)
+    @indirect fn solid(fp: u64, this: u64, c: Color, p: u64, mut out: u64) -> i32
+    @indirect fn set_color(fp: u64, this: u64, c: Color)
+    @indirect fn set_transform(fp: u64, this: u64, m: Matrix)
+    @indirect fn set_dpi(fp: u64, this: u64, x: f32, y: f32)
+    @indirect fn fill_rect(fp: u64, this: u64, r: RectF, brush: u64)
+    @indirect fn draw_rect(fp: u64, this: u64, r: RectF, brush: u64, w: f32, style: u64)
+    @indirect fn fill_round(fp: u64, this: u64, r: RoundedRect, brush: u64)
+    @indirect fn draw_round(fp: u64, this: u64, r: RoundedRect, brush: u64, w: f32, style: u64)
+    @indirect fn draw_line(fp: u64, this: u64, move a: Pt, move b: Pt, brush: u64, w: f32, style: u64)
+    @indirect fn fill_ellipse(fp: u64, this: u64, e: Ellipse, brush: u64)
+    @indirect fn draw_ellipse(fp: u64, this: u64, e: Ellipse, brush: u64, w: f32, style: u64)
+    @indirect fn draw_geometry(fp: u64, this: u64, g: u64, brush: u64, w: f32, style: u64)
+    @indirect fn fill_geometry(fp: u64, this: u64, g: u64, brush: u64, opacity: u64)
+    @indirect fn push_clip(fp: u64, this: u64, r: RectF, mode: u32)
+    @indirect fn draw_bitmap(fp: u64, this: u64, bmp: u64, dst: RectF, op: f32, interp: u32, src: RectF, persp: u64)
+    @indirect fn stroke_style(fp: u64, this: u64, p: StrokeProps, dashes: u64, n: u32, mut out: u64) -> i32
+    @indirect fn begin_figure(fp: u64, this: u64, move p: Pt, kind: u32)
+    @indirect fn end_figure(fp: u64, this: u64, kind: u32)
+    @indirect fn add_line(fp: u64, this: u64, move p: Pt)
+    @indirect fn add_bezier(fp: u64, this: u64, b: BezierSeg)
+    @indirect fn add_arc(fp: u64, this: u64, a: ArcSeg)
+    // DirectWrite
+    @indirect fn font_collection(fp: u64, this: u64, mut out: u64, check: i32) -> i32
+    @indirect fn find_family(fp: u64, this: u64, @ptr name: [u16], mut index: u32, mut exists: i32) -> i32
+    @indirect fn text_format(fp: u64, this: u64, @ptr family: [u16], coll: u64, weight: u32, style: u32, stretch: u32, size: f32, @ptr locale: [u16], mut out: u64) -> i32
+    @indirect fn text_layout(fp: u64, this: u64, @ptr s: [u16], n: u32, fmt: u64, w: f32, h: f32, mut out: u64) -> i32
+    @indirect fn draw_layout(fp: u64, this: u64, move at: Pt, layout: u64, brush: u64, opts: u32)
+    @indirect fn text_metrics(fp: u64, this: u64, mut m: TextMetrics) -> i32
+    @indirect fn set_trimming(fp: u64, this: u64, @ptr t: [u32], sign: u64) -> i32
+    @indirect fn hit_text(fp: u64, this: u64, pos: u32, trailing: i32, mut x: f32, mut y: f32, @ptr mut m: [u8]) -> i32
+    @indirect fn hit_point(fp: u64, this: u64, x: f32, y: f32, mut trailing: i32, mut inside: i32, @ptr mut m: [u8]) -> i32
+}
+
+@inline
+pub fn slot(obj: u64, i: u64) -> u64 needs { std.Unsafe } { rd64(rd64(obj, 0), i * 8) }
+
+pub fn query(obj: u64, iid: str) -> u64 needs { std.Unsafe, Com } {
+    let out: u64 = 0
+    let _ = Com.qi(slot(obj, 0), obj, guid(iid), mut out)
+    out
+}
+pub fn release(mut obj: u64) needs { std.Unsafe, Com } {
+    if obj != 0 {
+        let _ = Com.release(slot(obj, 2), obj)
+        obj = 0
+    }
+}

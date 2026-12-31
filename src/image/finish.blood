@@ -1,0 +1,252 @@
+namespace kova.image
+
+pub shareable extern service Cms {
+    fn open(@ptr d: [u8], n: u32) -> u64 = "cmsOpenProfileFromMem"
+    fn close(p: u64) -> i32 = "cmsCloseProfile"
+    fn srgb() -> u64 = "cmsCreate_sRGBProfile"
+    fn space(p: u64) -> u32 = "cmsGetColorSpace"
+    fn info(p: u64, what: u32, @ptr lang: [u8], @ptr country: [u8], @ptr mut out: [u8], n: u32) -> u32 = "cmsGetProfileInfoUTF8"
+    fn transform(a: u64, af: u32, b: u64, bf: u32, intent: u32, flags: u32) -> u64 = "cmsCreateTransform"
+    fn delete(t: u64) = "cmsDeleteTransform"
+    fn run(t: u64, src: u64, dst: u64, px: u32, lines: u32, src_stride: u32, dst_stride: u32, a: u32, b: u32) = "cmsDoTransformLineStride"
+}
+
+const BGRA: u32 = 0x4_4499
+const RGBA16: u32 = 0x4_009A
+const CMYK_REV: u32 = 0x6_2021
+/// One grey byte followed by three ignored ones.
+const GREY_IN_BGRA: u32 = 0x3_0189
+
+@derive(Copy)
+enum Op { Swap, Deep, Cmyk, Linear, Unpremul, Turn, Half, Profile }
+/// One pixel operation over all rows. Plain numbers, so worker threads can share it.
+@derive(Copy)
+struct Job {
+    op: Op
+    src: u64
+    st: u64
+    dst: u64
+    row: u64
+    w: u32
+    h: u32
+    a: u32 = 0
+    x: f32 = 1.0
+    y: f32 = 1.0
+    tr: u64 = 0
+    swap: bool = false
+    solid: bool = false
+}
+
+fn Job.band(j: Job, a: u64, b: u64) needs { Kern, Cms } {
+    let n = b - a
+    let s = j.src + a * j.st
+    let d = j.dst + a * j.row
+    match j.op {
+        .Swap => Kern.swap_rb(d, n * j.row / 4)
+        .Deep => Kern.rgba16(s, n * j.st / 2, d, n * j.row)
+        .Cmyk => Kern.cmyk(s, n * j.st, d, n * j.row)
+        .Linear => Kern.linear(s, n * j.st / 4, d, n * j.row, j.x, j.y)
+        .Unpremul => Kern.unpremul(d, n * j.row)
+        .Turn => Kern.turn(j.src, j.w.to_u64() * j.h.to_u64(), j.dst, j.w.to_u64() * j.h.to_u64(), j.w, j.h, j.a, a.to_u32(), b.to_u32())
+        .Half => Kern.half(j.src, j.st * j.h.to_u64(), d, n * j.row, j.w, n.to_u32(), a.to_u32(), j.h, j.a)
+        .Profile => {
+            if j.swap { Kern.swap_rb(s, n * j.st / 4) }
+            Cms.run(j.tr, s, d, j.w, n.to_u32(), j.st.to_u32(), j.row.to_u32(), 0, 0)
+            if j.solid { Kern.solid(d, n * j.row / 4) }
+        }
+    }
+}
+
+/// Runs a job over `total` output rows, split across threads when it is worth it.
+fn Job.run(j: Job, total: u64, threads: u64) needs { Kern, Cms, std.tasks.Tasks } {
+    let bands = if total * j.row < 262_144 || threads < 2 { 1u64 } else { threads * 2 }
+    if bands == 1 {
+        j.band(0, total)
+        return
+    }
+    let step = (total + bands - 1) / bands
+    std.tasks.for_n_unordered(bands, threads) { i =>
+        let a = i * step
+        let b = if a + step < total { a + step } else { total }
+        if a < b { j.band(a, b) }
+    }
+}
+
+/// Turns what a decoder left behind into straight sRGB BGRA with all halved levels.
+pub fn finish(mut p: kova.codec.Picture, want: kova.codec.Want) needs { kova.sys.Raw, Kern, Cms, std.tasks.Tasks } fails { kova.codec.DecodeError } {
+    if p.exif.len() > 0 {
+        let e = kova.codec.exif(p.exif)
+        for (k, v) in e.items { p.fact(k, v) }
+        // Every other format states its orientation itself and may repeat it here.
+        if p.orient == 1 && (p.format == "JPEG" || p.format == "PNG" || p.format == "WebP") { p.orient = e.orient }
+        p.exif.clear()
+    }
+    let w = p.w
+    let h = p.h
+    let t = want.threads
+    let row = w.to_u64() * 4
+    let src = p.buf
+    let st = p.stride
+    if !(p.raw is .Bgra8 | .Rgba8Direct) { p.section_for(w, h, want.budget)? }
+    let dst = p.bits
+    let rows = h.to_u64()
+    let job = Job { op: .Swap, src, st, dst, row, w, h }
+    if !want.icc { p.icc.clear() }
+    // Decoders name the stored model. Untagged colours of any of them are shown as sRGB.
+    for m in ["YCbCr", "XYB", "RGB", "RGBA", "Palette", "Graustufen", "Graustufen mit Alpha"] {
+        if p.space == m { p.space = "sRGB" }
+    }
+    let mapped = apply_profile(mut p, dst, t)
+    if !mapped {
+        match p.raw {
+            .Bgra8 => {}
+            .Rgba8Direct => job.run(rows, t)
+            .Rgba16 => Job { op: .Deep, ..job }.run(rows, t)
+            .Cmyk8 => Job { op: .Cmyk, ..job }.run(rows, t)
+            .LinearF32 => {
+                let gain = 1.0 / p.peak
+                let knee: f32 = if p.peak > 1.0 { 0.6 } else if over_white(src, st, w, rows) { 0.85 } else { 1.0 }
+                Job { op: .Linear, x: gain, y: knee, ..job }.run(rows, t)
+            }
+        }
+    }
+    if src != dst && src != 0 { let _ = kova.sys.Win.vfree(src, 0, 0x8000) }
+    p.buf = dst
+    if p.gamma > 0.0 { gamma(dst, row * h.to_u64(), p.gamma) }
+    p.opaque = !p.may_alpha || Kern.opaque(dst, row * h.to_u64() / 4) == 1
+    if p.premultiplied && !p.opaque { Job { op: .Unpremul, ..job }.run(rows, t) }
+    if want.screen.len() > 0 { to_screen(want.screen, job, t) }
+    if p.orient > 1 && p.orient <= 8 { reorient(mut p, t, want.budget)? }
+    build_levels(p, t)
+}
+
+fn over_white(src: u64, st: u64, w: u32, rows: u64) -> bool needs { Kern } {
+    for y in 0..rows { if Kern.bright(src + y * st, w.to_u64() * 4) != 0 { return true } }
+    false
+}
+fn gamma(at: u64, n: u64, g: f32) needs { std.Unsafe } {
+    let lut: Vec<u8> = []
+    for i in 0..256u64 { lut.push((srgb((i.to_f32() / 255.0).pow(g)) * 255.0 + 0.5).to_u8()) }
+    for i in 0..n {
+        if i % 4 != 3 { kova.sys.wr8(at, i, lut[kova.sys.rd8(at, i).to_u64()]) }
+    }
+}
+
+/// Colour conversion through the embedded profile. False when there is none or it does not fit.
+fn apply_profile(mut p: kova.codec.Picture, dst: u64, t: u64) -> bool needs { kova.sys.Raw, Kern, Cms, std.tasks.Tasks } {
+    if p.icc.len() < 128 || p.raw is .LinearF32 { return false }
+    let prof = Cms.open(p.icc, p.icc.len().to_u32())
+    if prof == 0 {
+        p.note("Das eingebettete Farbprofil ist beschädigt und wird ignoriert")
+        return false
+    }
+    defer drop_profile(prof)
+    let name = kova.sys.zeros(256)
+    let _ = Cms.info(prof, 0, b"en\0", b"US\0", mut name, 255)
+    p.space = std.text.from_utf8_lossy(kova.codec.clip(name, 0, zero_at(name)))
+    let space = Cms.space(prof)
+    let cmyk = p.raw is .Cmyk8
+    let fmt: u32 = match p.raw {
+        .Cmyk8 => if space == 0x434D_594B { CMYK_REV } else { 0u32 }
+        .Rgba16 => if space == 0x5247_4220 { RGBA16 } else { 0u32 }
+        _ => if space == 0x5247_4220 { BGRA } else if space == 0x4752_4159 && !p.may_alpha { GREY_IN_BGRA } else { 0u32 }
+    }
+    if fmt == 0 {
+        if !(space == 0x4752_4159) { p.note("Das Farbprofil passt nicht zum Farbraum der Datei und wird ignoriert") }
+        return false
+    }
+    let out = Cms.srgb()
+    defer drop_profile(out)
+    let flags: u32 = if cmyk || fmt == GREY_IN_BGRA { 0x2040 } else { 0x0400_2040 }
+    let tr = Cms.transform(prof, fmt, out, BGRA, 0, flags)
+    if tr == 0 {
+        p.note("Das Farbprofil lässt sich nicht anwenden")
+        return false
+    }
+    defer Cms.delete(tr)
+    if !(p.raw is .Cmyk8 | .Rgba16) && same_as_srgb(tr, fmt) { return false }
+    let src = p.buf
+    let st = p.stride
+    let w = p.w
+    let row = w.to_u64() * 4
+    Job { op: .Profile, src, st, dst, row, w, h: p.h, tr, swap: p.raw is .Rgba8Direct, solid: cmyk }.run(p.h.to_u64(), t)
+    true
+}
+/// Converts finished sRGB pixels to the colours of the monitor.
+fn to_screen(icc: Vec<u8>, job: Job, t: u64) needs { kova.sys.Raw, Kern, Cms, std.tasks.Tasks } {
+    let out = Cms.open(icc, icc.len().to_u32())
+    if out == 0 { return }
+    defer drop_profile(out)
+    let src = Cms.srgb()
+    defer drop_profile(src)
+    let tr = Cms.transform(src, BGRA, out, BGRA, 0, 0x0400_2040)
+    if tr == 0 { return }
+    defer Cms.delete(tr)
+    if !same_as_srgb(tr, BGRA) { Job { op: .Profile, src: job.dst, st: job.row, tr, ..job }.run(job.h.to_u64(), t) }
+}
+fn drop_profile(p: u64) needs { Cms } { let _ = Cms.close(p) }
+fn zero_at(b: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < b.len() && b[n] != 0 { n += 1 }
+    n
+}
+/// Most embedded profiles are sRGB. A small colour cube shows whether the transform changes anything.
+fn same_as_srgb(tr: u64, fmt: u32) -> bool needs { kova.sys.Raw, Cms } {
+    let a: Vec<u8> = []
+    for i in 0..125u64 {
+        let r = (i % 5 * 63).to_u8()
+        let grey = fmt == GREY_IN_BGRA
+        a.push(r)
+        a.push(if grey { r } else { (i / 5 % 5 * 63).to_u8() })
+        a.push(if grey { r } else { (i / 25 * 63).to_u8() })
+        a.push(255)
+    }
+    let b = a.clone()
+    Cms.run(tr, kova.sys.Win.addr8(a, 0, 0), kova.sys.Win.addr8(b, 0, 0), 125, 1, 500, 500, 0, 0)
+    let top = 0
+    for i in 0..500u64 {
+        let d = a[i].to_i32() - b[i].to_i32()
+        let m = if d < 0 { - d } else { d }
+        if i % 4 != 3 && m > top { top = m }
+    }
+    top <= 2
+}
+
+fn reorient(mut p: kova.codec.Picture, t: u64, budget: u64) needs { kova.sys.Raw, Kern, Cms, std.tasks.Tasks } fails { kova.codec.DecodeError } {
+    let old = p.section
+    let src = p.bits
+    let w = p.w
+    let h = p.h
+    let o = p.orient
+    let (nw, nh) = if o >= 5 { (h, w) } else { (w, h) }
+    p.section_for(nw, nh, budget)?
+    if o >= 5 {
+        let side = p.src_w
+        p.src_w = p.src_h
+        p.src_h = side
+    }
+    let dst = p.bits
+    Job { op: .Turn, src, st: 0, dst, row: nw.to_u64() * 4, w, h, a: o }.run(nh.to_u64(), t)
+    let _ = kova.sys.Win.unmap_view(src)
+    let _ = kova.sys.Win.close(old)
+    p.buf = dst
+}
+
+/// Writes the halved levels behind level 0.
+pub fn build_levels(p: kova.codec.Picture, t: u64) needs { Kern, Cms, std.tasks.Tasks } {
+    let w = p.w
+    let h = p.h
+    let at = p.bits
+    let soft: u32 = if p.opaque { 0 } else { 1 }
+    while w > 256 || h > 256 {
+        let nw = (w + 1) / 2
+        let nh = (h + 1) / 2
+        let n = w.to_u64() * h.to_u64() * 4
+        let to = at + n
+        let row = nw.to_u64() * 4
+        Job { op: .Half, src: at, st: w.to_u64() * 4, dst: to, row, w, h, a: soft }.run(nh.to_u64(), t)
+        at = to
+        w = nw
+        h = nh
+    }
+}

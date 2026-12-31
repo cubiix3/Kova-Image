@@ -1,0 +1,218 @@
+namespace kova.ui
+
+pub enum Kind {
+    Toggle
+    Pick(Vec<(str, str)>)
+    Range(i32, i32, i32, str)
+}
+pub struct Opt { key: str, group: u32, label: str, help: str, kind: Kind, first: i32, value: i32 }
+
+pub const GROUPS: [str; 16] = ["Allgemein", "Darstellung", "Bildanzeige", "Navigation", "Dateiformate", "Farbmanagement", "Animationen", "Video", "Audio", "Texturen", "Performance", "Cache", "Tastenkürzel", "Windows-Integration", "Datenschutz", "Über Kova Image"]
+
+fn toggle(key: str, group: u32, label: str, help: str, on: bool) -> Opt {
+    let v: i32 = if on { 1 } else { 0 }
+    Opt { key: key.clone(), group, label: label.clone(), help: help.clone(), kind: .Toggle, first: v, value: v }
+}
+/// `choices`: "word=Label|word=Label"
+fn pick(key: str, group: u32, label: str, help: str, choices: str, first: i32) -> Opt {
+    let list: Vec<(str, str)> = []
+    for c in choices.split("|") {
+        let at = c.find("=") ?? 0
+        list.push((c[0..at].clone(), c[at + 1..].clone()))
+    }
+    Opt { key: key.clone(), group, label: label.clone(), help: help.clone(), kind: .Pick(move list), first, value: first }
+}
+fn range(key: str, group: u32, label: str, help: str, lo: i32, hi: i32, step: i32, unit: str, first: i32) -> Opt {
+    Opt { key: key.clone(), group, label: label.clone(), help: help.clone(), kind: .Range(lo, hi, step, unit.clone()), first, value: first }
+}
+
+pub fn options() -> Vec<Opt> {
+    [
+        pick("start_view", 0, "Ansicht beim Start", "", "last=Zuletzt verwendet|standard=Standard|extended=Erweitert|minimal=Minimal", 0)
+        toggle("remember_window", 0, "Fenstergröße und Position merken", "", true)
+        toggle("confirm_delete", 0, "Vor dem Löschen fragen", "Gelöschte Dateien landen immer im Papierkorb.", false)
+        toggle("escape_exits", 0, "Esc schließt das Fenster", "Esc beendet zuerst Vollbild, Diashow und Dialoge.", false)
+        pick("theme", 1, "Farbschema", "", "dark=Dunkel|light=Hell|system=Wie Windows", 0)
+        pick("ui_scale", 1, "Größe der Oberfläche", "Zusätzlich zur Windows-Skalierung.", "80=80 %|90=90 %|100=100 %|110=110 %|125=125 %|150=150 %", 2)
+        toggle("show_status", 1, "Statusleiste anzeigen", "", true)
+        toggle("animations", 1, "Sanfte Übergänge", "Ist in Windows die Animation von Fenstern aus, bleiben sie aus.", true)
+        toggle("tooltips", 1, "Kurzinfos anzeigen", "", true)
+        toggle("auto_hide", 1, "Bedienelemente im Vollbild ausblenden", "", true)
+        range("side_width", 1, "Breite der Seitenleiste", "", 260, 560, 10, "px", 386)
+        pick("fit", 2, "Größe beim Öffnen", "", "window=An Fenster anpassen|width=An Breite anpassen|height=An Höhe anpassen|actual=Originalgröße", 0)
+        toggle("enlarge", 2, "Kleine Bilder beim Anpassen vergrößern", "", false)
+        toggle("keep_zoom", 2, "Zoom beim Blättern beibehalten", "", false)
+        pick("upscale", 2, "Vergrößern", "Automatisch zeigt ab 300 % die echten Pixel.", "auto=Automatisch|nearest=Pixelgenau|linear=Bilinear|cubic=Bikubisch", 0)
+        pick("downscale", 2, "Verkleinern", "", "high=Hohe Qualität|cubic=Bikubisch|linear=Bilinear|nearest=Pixelgenau", 0)
+        pick("alpha_back", 2, "Hintergrund transparenter Bilder", "", "checker=Schachbrett|dark=Dunkel|black=Schwarz|white=Weiß|gray=Grau|custom=Eigene Farbe", 0)
+        range("custom_r", 2, "Eigene Farbe, Rot", "", 0, 255, 5, "", 40)
+        range("custom_g", 2, "Eigene Farbe, Grün", "", 0, 255, 5, "", 90)
+        range("custom_b", 2, "Eigene Farbe, Blau", "", 0, 255, 5, "", 140)
+        pick("canvas", 2, "Fläche um das Bild", "", "auto=Wie die Oberfläche|dark=Dunkel|black=Schwarz|gray=Grau|light=Hell", 0)
+        toggle("wheel_zoom", 3, "Mausrad zoomt", "Aus: Das Mausrad blättert, Strg und Mausrad zoomt.", true)
+        pick("zoom_step", 3, "Zoomschritt", "", "10=10 %|20=20 %|25=25 %|50=50 %", 2)
+        toggle("wrap", 3, "Am Ende des Ordners von vorn beginnen", "", false)
+        pick("sort", 3, "Sortieren nach", "", "name=Name|modified=Änderungsdatum|size=Dateigröße", 0)
+        toggle("sort_descending", 3, "Absteigend sortieren", "", false)
+        toggle("natural_sort", 3, "Zahlen in Namen der Größe nach sortieren", "Bild 2 steht vor Bild 10.", true)
+        pick("slideshow_seconds", 3, "Diashow, Dauer pro Bild", "", "3=3 Sekunden|5=5 Sekunden|10=10 Sekunden|30=30 Sekunden", 1)
+        pick("raw", 4, "RAW-Fotos", "Die eingebettete Vorschau ist sofort da. Entwickeln rechnet das Bild aus den Sensordaten.", "preview=Eingebettete Vorschau|develop=Immer entwickeln", 0)
+        toggle("icc", 5, "Eingebettete Farbprofile anwenden", "", true)
+        toggle("monitor_profile", 5, "Farbprofil des Monitors berücksichtigen", "Verwendet das Profil, das Windows dem Monitor zuweist.", false)
+        toggle("autoplay", 6, "Animationen automatisch abspielen", "", true)
+        toggle("looping", 6, "Animationen wiederholen", "", true)
+        toggle("video_autoplay", 7, "Videos automatisch abspielen", "", true)
+        toggle("video_loop", 7, "Videos wiederholen", "", false)
+        toggle("video_hardware", 7, "Hardware-Decodierung verwenden", "Bei einem Fehler decodiert Kova Image in Software weiter.", true)
+        toggle("audio_autoplay", 8, "Audiodateien automatisch abspielen", "", true)
+        range("volume", 8, "Lautstärke", "", 0, 100, 5, "%", 80)
+        toggle("muted", 8, "Stumm", "", false)
+        toggle("texture_pixels", 9, "Texturen immer pixelgenau vergrößern", "", true)
+        toggle("texture_actual", 9, "Texturen in Originalgröße öffnen", "", false)
+        pick("renderer", 10, "Darstellung", "Automatisch nutzt die Grafikkarte und fällt bei Fehlern auf Software zurück.", "auto=Automatisch|software=Software (WARP)", 0)
+        pick("prefetch", 10, "Bilder im Voraus laden", "", "0=Aus|1=1 je Richtung|2=2 je Richtung|3=3 je Richtung", 1)
+        pick("workers", 10, "Gleichzeitige Decoder-Prozesse", "", "1=1|2=2|3=3|4=4", 2)
+        pick("cache_mb", 11, "Bild-Cache", "", "128=128 MB|256=256 MB|512=512 MB|1024=1 GB|2048=2 GB", 2)
+        pick("thumb_count", 11, "Vorschaubilder im Speicher", "", "60=60|120=120|240=240|480=480", 2)
+        toggle("remember_favorites", 14, "Favoriten speichern", "Favoriten liegen nur auf diesem PC.", true)
+        toggle("remember_view", 14, "Zuletzt verwendete Ansicht speichern", "", true)
+    ]
+}
+
+pub struct Settings {
+    list: Vec<Opt> = []
+    /// Window and view state that has no entry in the settings window.
+    state: Vec<(str, str)> = []
+    keys: Vec<(str, str)> = []
+    changed: bool = false
+}
+pub fn Settings.index(s: Settings, key: str) -> u64 {
+    for i in 0..s.list.len() { if s.list[i].key == key { return i } }
+    0
+}
+pub fn Settings.get(s: Settings, key: str) -> i32 { s.list[s.index(key)].value }
+pub fn Settings.on(s: Settings, key: str) -> bool { s.get(key) != 0 }
+/// The word behind a choice, read as a number.
+pub fn Settings.number(s: Settings, key: str) -> u32 {
+    if s.list[s.index(key)].kind is .Pick(l) { return std.num.parse_u32(l[s.get(key).to_u64()].0) ?? 0 }
+    s.get(key).to_u32()
+}
+pub fn Settings.word(s: Settings, key: str) -> str {
+    if s.list[s.index(key)].kind is .Pick(l) { return l[s.get(key).to_u64()].0.clone() }
+    ""
+}
+pub fn Settings.put(mut s: Settings, i: u64, v: i32) {
+    let v2 = match s.list[i].kind {
+        .Toggle => if v != 0 { 1i32 } else { 0i32 }
+        .Pick(l) => if v < 0 { 0i32 } else if v.to_u64() >= l.len() { l.len().to_i32() - 1 } else { v }
+        .Range(lo, hi, _, _) => if v < lo { lo } else if v > hi { hi } else { v }
+    }
+    if s.list[i].value != v2 {
+        s.list[i].value = v2
+        s.changed = true
+    }
+}
+pub fn Settings.set(mut s: Settings, key: str, v: i32) { s.put(s.index(key), v) }
+pub fn Settings.state_of(s: Settings, key: str) -> str {
+    for (k, v) in s.state { if k == key { return v.clone() } }
+    ""
+}
+pub fn Settings.keep(mut s: Settings, key: str, v: str) {
+    for i in 0..s.state.len() {
+        if s.state[i].0 == key {
+            if s.state[i].1 != v {
+                s.state[i].1 = v.clone()
+                s.changed = true
+            }
+            return
+        }
+    }
+    s.state.push((key.clone(), v.clone()))
+    s.changed = true
+}
+
+pub fn Settings.read(mut s: Settings, text: str) {
+    for line in text.split("\n") {
+        let at = line.find("=") ?? 0
+        if at == 0 { continue }
+        let key = line[0..at].trim()
+        let value = line[at + 1..].trim()
+        if key.starts_with("key.") {
+            s.keys.push((key[4..].clone(), value.clone()))
+            continue
+        }
+        if key.starts_with("state.") {
+            s.state.push((key[6..].clone(), value.clone()))
+            continue
+        }
+        for i in 0..s.list.len() {
+            if s.list[i].key != key { continue }
+            let v: Option<i32> = .None
+            match s.list[i].kind {
+                .Toggle => { if value == "true" { v = .Some(1) } else if value == "false" { v = .Some(0) } }
+                .Pick(l) => { for j in 0..l.len() { if l[j].0 == value { v = .Some(j.to_i32()) } } }
+                .Range(_, _, _, _) => { v = .Some(std.num.parse_i32(value) ?? s.list[i].value) }
+            }
+            if v is .Some(n) { s.put(i, n) }
+        }
+    }
+    s.changed = false
+}
+pub fn Settings.write(s: Settings) -> str {
+    let t = ""
+    for o in s.list {
+        let v = match o.kind {
+            .Toggle => if o.value != 0 { "true" } else { "false" }
+            .Pick(l) => l[o.value.to_u64()].0.clone()
+            .Range(_, _, _, _) => "${o.value}"
+        }
+        t.push("${o.key}=$v\n")
+    }
+    for (k, v) in s.keys { t.push("key.$k=$v\n") }
+    for (k, v) in s.state { t.push("state.$k=$v\n") }
+    t
+}
+
+/// `%LOCALAPPDATA%\Kova Image`, or the folder beside a portable copy that has a `portable.txt`.
+pub fn data_folder(exe: str) -> str needs { kova.sys.Raw } {
+    let at = exe.rfind("\\") ?? 0
+    let home = exe[0..at].clone()
+    if kova.sys.Win.file_attributes(kova.sys.long_path("$home\\portable.txt")) != 0xFFFF_FFFF { return "$home\\data" }
+    let buf = kova.sys.units(32768)
+    let _ = kova.sys.Win.env_var(kova.sys.wide("LOCALAPPDATA"), mut buf, 32768)
+    "${kova.sys.from_wide(buf)}\\Kova Image"
+}
+pub fn load_text(path: str, max: u64) -> str needs { kova.sys.Raw } {
+    let f = kova.sys.Win.create_file(kova.sys.long_path(path), 0x8000_0000, 7, 0, 3, 0, 0)
+    if f == 0xFFFF_FFFF_FFFF_FFFF { return "" }
+    let b = kova.sys.zeros(max)
+    let got: u32 = 0
+    let _ = kova.sys.Win.read_file(f, kova.sys.Win.addr8(b, 0, 0), max.to_u32(), mut got, 0)
+    let _ = kova.sys.Win.close(f)
+    std.text.from_utf8_lossy(b[0..got.to_u64()])
+}
+/// Replaces a file in one step, so a crash leaves the old or the new content.
+pub fn save_text(folder: str, name: str, text: str) needs { kova.sys.Raw } {
+    let _ = kova.sys.Win.create_directory(kova.sys.long_path(folder), 0)
+    let tmp = kova.sys.long_path("$folder\\$name.tmp")
+    let f = kova.sys.Win.create_file(tmp, 0x4000_0000, 0, 0, 2, 0, 0)
+    if f == 0xFFFF_FFFF_FFFF_FFFF { return }
+    let wrote: u32 = 0
+    let ok = kova.sys.Win.write_file(f, std.bytes.of_str(text), text.len().to_u32(), mut wrote, 0)
+    let _ = kova.sys.Win.close(f)
+    if ok != 0 && wrote.to_u64() == text.len() { let _ = kova.sys.Win.move_file(tmp, kova.sys.long_path("$folder\\$name"), 1) }
+}
+
+test "settings survive a round trip and ignore nonsense" {
+    let s = Settings { list: options() }
+    s.read("fit=width\nwrap=true\nvolume=900\nsort=banana\nkey.next=N\nstate.mode=2\nold=1\n")
+    assert s.word("fit") == "width"
+    assert s.on("wrap")
+    assert s.get("volume") == 100
+    assert s.get("sort") == 0
+    let t = Settings { list: options() }
+    t.read(s.write())
+    assert t.word("fit") == "width"
+    assert t.state_of("mode") == "2"
+    assert t.keys.len() == 1
+}

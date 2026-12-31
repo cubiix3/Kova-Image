@@ -1,0 +1,527 @@
+namespace kova.codec
+
+pub extern service KtxLib {
+    fn load(d: u64, n: u64, flags: u32, mut t: u64) -> i32 = "ktxTexture2_CreateFromMemory"
+    fn create(info: u64, storage: i32, mut t: u64) -> i32 = "ktxTexture2_Create"
+    fn free(t: u64) = "ktxTexture2_Destroy"
+    fn packed(t: u64) -> u8 = "ktxTexture2_NeedsTranscoding"
+    fn transcode(t: u64, fmt: i32, flags: u32) -> i32 = "ktxTexture2_TranscodeBasis"
+    fn astc(t: u64) -> i32 = "ktxTexture2_DecodeAstc"
+    fn offset(t: u64, level: u32, layer: u32, face: u32, mut at: u64) -> i32 = "ktxTexture2_GetImageOffset"
+    fn premultiplied(t: u64) -> u8 = "ktxTexture2_GetPremultipliedAlpha"
+    fn text(e: i32) -> u64 = "ktxErrorString"
+}
+// ktxTexture2 of libktx 4 on 64 bit.
+const KTX_W: u64 = 36
+const KTX_DATA_SIZE: u64 = 104
+const KTX_DATA: u64 = 112
+const KTX_FORMAT: u64 = 120
+
+/// Vulkan's names for texel layouts.
+fn vk_surface(f: u32) -> Option<Surface> {
+    let dxgi: u32 = match f {
+        5 => return .Some(masks("B5G6R5 (umgekehrt)", 16, [0x1F, 0x7E0, 0xF800, 0]))
+        2 => 191
+        3 => return .Some(masks("B4G4R4A4", 16, [0xF0, 0xF00, 0xF000, 0xF]))
+        4 => 85
+        6 => return .Some(masks("R5G5B5A1", 16, [0xF800, 0x7C0, 0x3E, 1]))
+        7 => return .Some(masks("B5G5R5A1 (A unten)", 16, [0x3E, 0x7C0, 0xF800, 1]))
+        8 => 86
+        1000340000 => 115
+        1000340001 => return .Some(masks("A4B4G4R4", 16, [0xF, 0xF0, 0xF00, 0xF000]))
+        9 | 15 => 61
+        10 => 63
+        13 => 62
+        14 => 64
+        16 | 22 => 49
+        17 => 51
+        20 => 50
+        21 => 52
+        23 | 29 => return .Some(bytes_of("R8G8B8", 3, [0, 1, 2, ABSENT]))
+        24 => return .Some(numbers("R8G8B8_SNORM", .S8, 3, false))
+        27 => return .Some(numbers("R8G8B8_UINT", .U8, 3, true))
+        28 => return .Some(numbers("R8G8B8_SINT", .S8, 3, true))
+        30 | 36 => return .Some(bytes_of("B8G8R8", 3, [2, 1, 0, ABSENT]))
+        37 | 51 => 28
+        38 | 52 => 31
+        41 | 55 => 30
+        42 | 56 => 32
+        43 | 57 => 29
+        44 => 87
+        50 => 91
+        58 => return .Some(masks("A2R10G10B10", 32, [0x3FF0_0000, 0xFFC00, 0x3FF, 0xC000_0000]))
+        64 => 24
+        68 => 25
+        70 => 56
+        71 => 58
+        74 => 57
+        75 => 59
+        76 => 54
+        77 => 35
+        78 => 37
+        81 => 36
+        82 => 38
+        83 => 34
+        84 => return .Some(numbers("R16G16B16_UNORM", .U16, 3, false))
+        85 => return .Some(numbers("R16G16B16_SNORM", .S16, 3, false))
+        88 => return .Some(numbers("R16G16B16_UINT", .U16, 3, true))
+        89 => return .Some(numbers("R16G16B16_SINT", .S16, 3, true))
+        90 => return .Some(numbers("R16G16B16_FLOAT", .F16, 3, false))
+        91 => 11
+        92 => 13
+        95 => 12
+        96 => 14
+        97 => 10
+        98 => 42
+        99 => 43
+        100 => 41
+        101 => 17
+        102 => 18
+        103 => 16
+        104 => 7
+        105 => 8
+        106 => 6
+        107 => 3
+        108 => 4
+        109 => 2
+        122 => 26
+        123 => 67
+        124 => 55
+        125 => 45
+        126 => 40
+        127 => 61
+        129 => 45
+        131 | 132 => return .Some(Surface { alpha: false, ..blocks("BC1_RGB", .Bc1) })
+        133 => 71
+        134 => 72
+        135 => 74
+        136 => 75
+        137 => 77
+        138 => 78
+        139 => 80
+        140 => 81
+        141 => 83
+        142 => 84
+        143 => 95
+        144 => 96
+        145 => 98
+        146 => 99
+        147 | 148 => return .Some(blocks("ETC2_RGB8", .Etc2))
+        149 | 150 => return .Some(blocks("ETC2_RGB8A1", .Etc2a1))
+        151 | 152 => return .Some(blocks("ETC2_RGBA8", .Etc2a8))
+        153 => return .Some(blocks("EAC_R11", .EacR))
+        154 => return .Some(blocks("EAC_R11_SNORM", .EacRs))
+        155 => return .Some(blocks("EAC_RG11", .EacRg))
+        156 => return .Some(blocks("EAC_RG11_SNORM", .EacRgs))
+        1000054000 | 1000054004 => return .Some(blocks("PVRTC1_2BPP", .Pvrtc2))
+        1000054001 | 1000054005 => return .Some(blocks("PVRTC1_4BPP", .Pvrtc4))
+        _ => return .None
+    }
+    dxgi_surface(dxgi)
+}
+fn is_astc(vk: u32) -> bool { (vk >= 157 && vk <= 184) || (vk >= 1000066000 && vk <= 1000066013) }
+fn ktx_check(rc: i32) needs { kova.sys.Raw, KtxLib } fails { DecodeError } {
+    if rc == 0 { return }
+    let text = "libktx: ${kova.sys.cstr_at(KtxLib.text(rc), 160)}"
+    fail if rc == 16 || rc == 18 { variant(text) } else { bad(text) }
+}
+
+pub fn ktx2(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, KtxLib, Bc, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "libktx"
+    p.format = "KTX2"
+    if pyramid_bytes(le32(d, 20), max32(le32(d, 24), 1)) > want.budget { fail DecodeError { kind: .Limit, what: "Die Textur ist zu groß" } }
+    if !ktx2_whole(d) { fail bad("Die Texturdaten passen nicht zum Dateikopf") }
+    let t: u64 = 0
+    ktx_check(KtxLib.load(addr(d), d.len(), 1, mut t))?
+    defer KtxLib.free(t)
+    kova.sys.hold(d)
+    let vk = kova.sys.rd32(t, KTX_FORMAT)
+    let extra = le32(d, 44)
+    let astc = is_astc(vk)
+    let basis = KtxLib.packed(t) != 0
+    if basis { ktx_check(KtxLib.transcode(t, 13, 0))? } else if astc { ktx_check(KtxLib.astc(t))? }
+    let w = kova.sys.rd32(t, KTX_W)
+    let h = max32(kova.sys.rd32(t, KTX_W + 4), 1)
+    let deep = max32(kova.sys.rd32(t, KTX_W + 8), 1)
+    let mips = max32(kova.sys.rd32(t, 52), 1)
+    let layers = max32(kova.sys.rd32(t, 56), 1)
+    let faces = max32(kova.sys.rd32(t, 60), 1)
+    let found = vk_surface(kova.sys.rd32(t, KTX_FORMAT))
+    let .Some(s) = found else { fail variant("KTX2 mit Vulkan-Format $vk") }
+    if basis { s.name = if extra == 1 { "Basis Universal ETC1S" } else { "Basis Universal UASTC" } } else if astc { s.name = astc_name(vk) }
+    if KtxLib.premultiplied(t) != 0 { p.premultiplied = true }
+    let level = min32(want.mip, mips - 1)
+    if want.side > 0 && want.mip == 0 { while level + 1 < mips && max32(w, h) >> (level + 1) >= want.side { level += 1 } }
+    let layer = if deep > 1 { 0 } else { min32(want.page, layers - 1) }
+    let slice = if deep > 1 { min32(want.page, halved(deep, level) - 1) } else { min32(want.face, faces - 1) }
+    let at: u64 = 0
+    ktx_check(KtxLib.offset(t, level, layer, slice, mut at))?
+    let size = kova.sys.rd64(t, KTX_DATA_SIZE)
+    let base = kova.sys.rd64(t, KTX_DATA)
+    let (lw, lh) = (halved(w, level), halved(h, level))
+    let n = s.bytes(lw, lh)
+    if base == 0 || at > size || n > size - at { fail bad("Die Texturdaten sind unvollständig") }
+    if level > 0 && want.mip == 0 {
+        p.reduced = true
+        p.src_w = w
+        p.src_h = h
+    }
+    texture_facts(s, mips, faces, layers, deep, size, mut p)
+    if extra == 2 { p.fact("Zusatzkompression", "Zstandard") } else if extra == 3 { p.fact("Zusatzkompression", "ZLIB") }
+    let own = kova.sys.bytes_at(base + at, n)
+    s.read(own, s.pitch(lw), lw, lh, [], want, mut p)?
+}
+/// libktx and its transcoders trust the sizes in the header, so they are compared with the data first.
+fn ktx2_whole(d: [u8]) -> bool {
+    let vk = le32(d, 12)
+    let scheme = le32(d, 44)
+    let (w, h, deep) = (le32(d, 20), max32(le32(d, 24), 1), max32(le32(d, 28), 1))
+    let parts = max32(le32(d, 32), 1).to_u64().saturating_mul(max32(le32(d, 36), 1).to_u64())
+    let mips = max32(le32(d, 40), 1)
+    if mips > 32 { return false }
+    // Blocks of 16 bytes: ASTC, or UASTC, which has no Vulkan format of its own.
+    let cell: (u64, u64) = if is_astc(vk) { astc_cell(vk) } else { (4, 4) }
+    let blocks = is_astc(vk) || (vk == 0 && scheme != 1)
+    let images: u64 = 0
+    let global = clip(d, le64(d, 64), le64(d, 72))
+    for m in 0..mips {
+        let i = 80 + m.to_u64() * 24
+        let n = le64(d, i + 8)
+        if le64(d, i) > d.len() || n > d.len() - le64(d, i) { return false }
+        let slices = parts.saturating_mul(halved(deep, m).to_u64())
+        let need = ((halved(w, m).to_u64() + cell.0 - 1) / cell.0 * ((halved(h, m).to_u64() + cell.1 - 1) / cell.1)).saturating_mul(16)
+        if blocks && (if scheme == 0 { n } else { le64(d, i + 16) }) < need.saturating_mul(slices) { return false }
+        if scheme != 1 { continue }
+        // 20 bytes describe each image of a Basis file behind a header of 20 bytes.
+        if slices > global.len() / 20 { return false }
+        for k in images..images + slices {
+            let q = 20 + k * 20
+            if le32(global, q + 4).to_u64() + le32(global, q + 8).to_u64() > n || le32(global, q + 12).to_u64() + le32(global, q + 16).to_u64() > n { return false }
+        }
+        images += slices
+    }
+    scheme != 1 || 20 + images * 20 + le32(global, 4).to_u64() + le32(global, 8).to_u64() + le32(global, 12).to_u64() + le32(global, 16).to_u64() <= global.len()
+}
+fn astc_name(vk: u32) -> str {
+    let sizes: [str; 14] = ["4x4", "5x4", "5x5", "6x5", "6x6", "8x5", "8x6", "8x8", "10x5", "10x6", "10x8", "10x10", "12x10", "12x12"]
+    "ASTC ${sizes[(if vk >= 1000066000 { vk - 1000066000 } else { (vk - 157) / 2 }).to_u64() % 14]}"
+}
+fn texture_facts(s: Surface, mips: u32, faces: u32, layers: u32, deep: u32, bytes: u64, mut p: Picture) {
+    p.pages = if deep > 1 { deep } else { layers }
+    p.page_word = if deep > 1 { "Schicht" } else { "Ebene" }
+    p.depth = depth_of(s)
+    p.variant = "${s.name}${if faces > 1 { ", Würfeltextur" } else if deep > 1 { ", Volumentextur" } else { "" }}"
+    p.texture = .Some(Texture { layout: s.name.clone(), mips, faces, layers, depth: deep, bytes })
+}
+
+/// One surface of ASTC blocks to RGBA8.
+fn astc_surface(d: [u8], vk: u32, w: u32, h: u32) -> Vec<u8> needs { kova.sys.Raw, KtxLib } fails { DecodeError } {
+    // ktxTextureCreateInfo: format, size, one of everything.
+    let info: Vec<u32> = [0, vk, 0, 0, w, h, 1, 2, 1, 1, 1, 0]
+    let t: u64 = 0
+    ktx_check(KtxLib.create(kova.sys.Win.addr32(info, 0, 0), 1, mut t))?
+    kova.sys.hold(info)
+    defer KtxLib.free(t)
+    let n = least(kova.sys.rd64(t, KTX_DATA_SIZE), d.len())
+    let _ = kova.sys.Win.write8(kova.sys.rd64(t, KTX_DATA), d, n)
+    ktx_check(KtxLib.astc(t))?
+    kova.sys.bytes_at(kova.sys.rd64(t, KTX_DATA), least(kova.sys.rd64(t, KTX_DATA_SIZE), w.to_u64() * h.to_u64() * 4))
+}
+fn astc_cell(vk: u32) -> (u64, u64) {
+    let c: [(u64, u64); 14] = [(4, 4), (5, 4), (5, 5), (6, 5), (6, 6), (8, 5), (8, 6), (8, 8), (10, 5), (10, 6), (10, 8), (10, 10), (12, 10), (12, 12)]
+    c[(if vk >= 1000066000 { vk - 1000066000 } else { (vk - 157) / 2 }).to_u64() % 14]
+}
+
+/// Textures that keep all parts of a level together, as KTX and PVR do.
+@derive(Copy)
+struct Levels { at: u64, w: u32, h: u32, deep: u32, mips: u32, layers: u32, faces: u32, pad: u64 = 1, sized: bool = false, big: bool = false, astc: u32 = 0 }
+
+fn read_level(d: [u8], c: Levels, s: Surface, want: Want, mut p: Picture) needs { kova.sys.Raw, KtxLib, Bc, Px, std.tasks.Tasks } fails { DecodeError } {
+    let top: u32 = 1
+    while max32(max32(c.w, c.h), c.deep).to_u64() >> top != 0 { top += 1 }
+    let mips = min32(max32(c.mips, 1), top)
+    if pyramid_bytes(c.w, c.h) > want.budget { fail DecodeError { kind: .Limit, what: "Die Textur mit ${c.w} x ${c.h} Bildpunkten ist zu groß" } }
+    let level = min32(want.mip, mips - 1)
+    if want.side > 0 && want.mip == 0 { while level + 1 < mips && max32(c.w, c.h) >> (level + 1) >= want.side { level += 1 } }
+    let at = c.at
+    for m in 0..level + 1 {
+        if c.sized { at += 4 }
+        let (w, h, z) = (halved(c.w, m), halved(c.h, m), halved(c.deep, m))
+        let one = if c.astc > 0 { astc_bytes(c.astc, w, h) } else { padded_to(s.pitch(w), c.pad) * s.lines(h) }
+        let parts = c.layers.to_u64().saturating_mul(c.faces.to_u64()).saturating_mul(z.to_u64())
+        if m < level {
+            at = at.saturating_add(padded_to(one.saturating_mul(parts), if c.sized { 4 } else { 1 }))
+            continue
+        }
+        let layer = if c.deep > 1 { 0 } else { min32(want.page, c.layers - 1) }
+        let face = min32(want.face, c.faces - 1)
+        let slice = if c.deep > 1 { min32(want.page, z - 1) } else { 0 }
+        let k = (layer.to_u64() * c.faces.to_u64() + face.to_u64()) * z.to_u64() + slice.to_u64()
+        at = at.saturating_add(one.saturating_mul(k))
+        if at >= d.len() { fail bad("Dieser Teil der Textur fehlt in der Datei") }
+        if level > 0 && want.mip == 0 {
+            p.reduced = true
+            p.src_w = c.w
+            p.src_h = c.h
+        }
+        texture_facts(s, mips, c.faces, c.layers, c.deep, d.len() - c.at, mut p)
+        let body = clip(d, at, one)
+        if c.astc > 0 {
+            if body.len() < one { p.note("Die Texturdaten sind unvollständig") }
+            let v = astc_surface(body, c.astc, w, h)?
+            let plain = Surface { name: s.name.clone(), ..bytes_of("", 4, [0, 1, 2, 3]) }
+            plain.read(v, w.to_u64() * 4, w, h, [], want, mut p)?
+            return
+        }
+        if c.big && s.rows.op is .Fields {
+            let v = swapped(body, (s.bits / 8).to_u64())
+            s.read(v, padded_to(s.pitch(w), c.pad), w, h, [], want, mut p)?
+            return
+        }
+        let q = Surface { name: s.name.clone(), rows: Rows { big: if c.big { 1 } else { 0 }, ..s.rows }, ..s }
+        q.read(body, padded_to(s.pitch(w), c.pad), w, h, [], want, mut p)?
+    }
+}
+fn astc_bytes(vk: u32, w: u32, h: u32) -> u64 {
+    let (a, b) = astc_cell(vk)
+    ((w.to_u64() + a - 1) / a).saturating_mul((h.to_u64() + b - 1) / b).saturating_mul(16)
+}
+
+/// OpenGL's names: compressed formats by the internal format, the rest by layout and type.
+fn gl_surface(kind: u32, format: u32, internal: u32) -> Option<Surface> {
+    if kind == 0 {
+        let vk: u32 = match internal {
+            0x83F0 => 131
+            0x83F1 => 133
+            0x83F2 => 135
+            0x83F3 => 137
+            0x8C4C => 132
+            0x8C4D => 134
+            0x8C4E => 136
+            0x8C4F => 138
+            0x8DBB => 139
+            0x8DBC => 140
+            0x8DBD => 141
+            0x8DBE => 142
+            0x8E8F => 143
+            0x8E8E => 144
+            0x8E8C => 145
+            0x8E8D => 146
+            0x8D64 => return .Some(blocks("ETC1_RGB8", .Etc1))
+            0x9270 => 153
+            0x9271 => 154
+            0x9272 => 155
+            0x9273 => 156
+            0x9274 | 0x9275 => 147
+            0x9276 | 0x9277 => 149
+            0x9278 | 0x9279 => 151
+            0x8C00 | 0x8C02 | 0x8A55 | 0x8A57 => 1000054001
+            0x8C01 | 0x8C03 | 0x8A54 | 0x8A56 => 1000054000
+            _ => return .None
+        }
+        return vk_surface(vk)
+    }
+    match kind {
+        0x8363 => return vk_surface(4)
+        0x8033 => return vk_surface(2)
+        0x8034 => return vk_surface(6)
+        0x8368 => return vk_surface(64)
+        0x8C3B => return vk_surface(122)
+        0x8C3E => return vk_surface(123)
+        _ => {}
+    }
+    let type_of: Num = match kind { 0x1401 => .U8, 0x1400 => .S8, 0x1403 => .U16, 0x1402 => .S16, 0x1405 => .U32, 0x1404 => .S32, 0x1406 => .F32, 0x140B | 0x8D61 => .F16, _ => return .None }
+    let word = match type_of { .U8 => "8", .S8 => "8_SNORM", .U16 => "16", .S16 => "16_SNORM", .U32 => "32_UINT", .S32 => "32_SINT", .F16 => "16_FLOAT", _ => "32_FLOAT" }
+    let z = type_of.size().to_u32()
+    let whole = format == 0x8D94 || format == 0x8228 || format == 0x8D98 || format == 0x8D99
+    let s = match format {
+        0x1903 | 0x8D94 | 0x1909 | 0x1902 => numbers("R$word", type_of, 1, whole)
+        0x8227 | 0x8228 => numbers("RG$word", type_of, 2, whole)
+        0x1907 | 0x8D98 => numbers("RGB$word", type_of, 3, whole)
+        0x1908 | 0x8D99 => numbers("RGBA$word", type_of, 4, whole)
+        0x80E0 | 0x80E1 => {
+            let q = numbers("BGR${if format == 0x80E1 { "A" } else { "" }}$word", type_of, if format == 0x80E1 { 4 } else { 3 }, false)
+            q.rows.a = [2 * z, z, 0, q.rows.a[3]]
+            q
+        }
+        0x190A => {
+            let q = numbers("LA$word", type_of, 4, false)
+            q.bits = z * 16
+            q.rows.step = z * 2
+            q.rows.a = [0, 0, 0, z]
+            q
+        }
+        0x1906 => {
+            let q = numbers("A$word", type_of, 1, false)
+            q.alpha = true
+            q.rows.a = [ABSENT, ABSENT, ABSENT, 0]
+            q.rows.b = [0.0, 0.0, 0.0, 0.0]
+            q
+        }
+        _ => return .None
+    }
+    .Some(s)
+}
+
+pub fn ktx(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, KtxLib, Bc, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "Kova KTX"
+    p.format = "KTX"
+    if d.len() < 68 { fail bad("Der KTX-Kopf ist unvollständig") }
+    let big = le32(d, 12) == 0x0102_0304
+    let kind = u32of(d, 16, big)
+    let internal = u32of(d, 28, big)
+    let astc: u32 = if internal >= 0x93B0 && internal <= 0x93BD { 157 + (internal - 0x93B0) * 2 } else if internal >= 0x93D0 && internal <= 0x93DD { 158 + (internal - 0x93D0) * 2 } else { 0 }
+    let found = if astc > 0 { Option.Some(Surface { alpha: true, ..blocks(astc_name(astc), .Bc7) }) } else { gl_surface(kind, u32of(d, 24, big), internal) }
+    let .Some(s) = found else { fail variant("KTX mit OpenGL-Format $internal") }
+    read_level(d, Levels {
+        at: 64 + u32of(d, 60, big).to_u64(), w: max32(u32of(d, 36, big), 1), h: max32(u32of(d, 40, big), 1), deep: max32(u32of(d, 44, big), 1)
+        layers: max32(u32of(d, 48, big), 1), faces: max32(u32of(d, 52, big), 1), mips: u32of(d, 56, big), pad: if kind == 0 { 1 } else { 4 }, sized: true, big, astc
+    }, s, want, mut p)?
+}
+
+/// Numeric PVR formats and those spelled out as channel letters with bit counts.
+fn pvr_surface(lo: u32, hi: u32, kind: u32) -> Option<Surface> {
+    if hi == 0 {
+        let vk: u32 = match lo {
+            0 | 1 => 1000054000
+            2 | 3 => 1000054001
+            6 => return .Some(blocks("ETC1_RGB8", .Etc1))
+            7 => 133
+            8 | 9 => 135
+            10 | 11 => 137
+            12 => 139
+            13 => 141
+            14 => if kind == 13 { 143 } else { 144 }
+            15 => 145
+            16 => return .Some(Surface { name: "UYVY", bits: 16, rows: Rows { op: .Yuv422, a: [1, 0, 3, 2], ..no_rows() } })
+            17 => return dxgi_surface(107)
+            18 => return .Some(Surface { name: "BW1", bits: 1, rows: Rows { op: .IndexLow, bits: 1, ..no_rows() } })
+            19 => 123
+            20 => return dxgi_surface(68)
+            21 => return dxgi_surface(69)
+            22 => 147
+            23 => 151
+            24 => 149
+            25 => if kind == 1 { 154 } else { 153 }
+            26 => if kind == 1 { 156 } else { 155 }
+            _ => return .None
+        }
+        return vk_surface(vk)
+    }
+    let name: Vec<u8> = []
+    let bits: [u32; 4] = [0, 0, 0, 0]
+    let n: u32 = 0
+    let total: u32 = 0
+    for i in 0..4u32 {
+        let c = (lo >> (i * 8)) & 255
+        let b = (hi >> (i * 8)) & 255
+        if c == 0 || b == 0 { break }
+        if c < 32 || c > 126 || b > 32 { return .None }
+        name.push(c.to_u8())
+        bits[i.to_u64()] = b
+        total += b
+        n += 1
+    }
+    if n == 0 { return .None }
+    let word = std.text.from_utf8_lossy(name)
+    let even = true
+    for i in 0..n.to_u64() { if bits[i] != bits[0] { even = false } }
+    let full = "${std.text.ascii_upper_str(word)}${bits[0]}${if n > 1 && !even { "${bits[1]}${bits[2]}${if n > 3 { "${bits[3]}" } else { "" }}" } else { "" }}"
+    if even && (bits[0] == 8 || bits[0] == 16 || bits[0] == 32) {
+        let float = kind == 12 || kind == 13
+        let signed = kind % 2 == 1 && !float
+        let type_of: Num = match bits[0] { 8 => if signed { .S8 } else { .U8 }, 16 => if float { .F16 } else if signed { .S16 } else { .U16 }, _ => if float { .F32 } else if signed { .S32 } else { .U32 } }
+        let q = numbers(full, type_of, n, kind == 2 || kind == 3 || kind == 6 || kind == 7 || kind == 10 || kind == 11)
+        let z = type_of.size().to_u32()
+        let grey = false
+        let a: [u32; 4] = [ABSENT, ABSENT, ABSENT, ABSENT]
+        for i in 0..n {
+            match name[i.to_u64()] {
+                'r' => { a[0] = i * z }
+                'g' => { a[1] = i * z }
+                'b' => { a[2] = i * z }
+                'a' => { a[3] = i * z }
+                'x' => {}
+                _ => { grey = true }
+            }
+        }
+        if grey || n == 1 && a[0] == 0 { a = [0, 0, 0, a[3]] }
+        q.rows.a = a
+        q.alpha = a[3] != ABSENT
+        let half: f32 = if signed { q.rows.b[0] } else { 0.0 }
+        q.rows.b = [if a[0] == ABSENT { 0.0 } else { half }, if a[1] == ABSENT { 0.0 } else { half }, if a[2] == ABSENT { 0.0 } else { half }, if a[3] == ABSENT { if float { 1.0 } else { 255.0 } } else { 0.0 }]
+        return .Some(q)
+    }
+    if total != 16 && total != 32 && total != 8 && total != 24 { return .None }
+    let m: [u32; 4] = [0, 0, 0, 0]
+    let left = total
+    for i in 0..n.to_u64() {
+        left -= bits[i]
+        let v = (((1u64 << bits[i]) - 1) << left).to_u32()
+        match name[i] { 'r' | 'l' => { m[0] = v }, 'g' => { m[1] = v }, 'b' => { m[2] = v }, 'a' => { m[3] = v }, _ => {} }
+    }
+    if kind == 13 && total == 32 { return vk_surface(122) }
+    .Some(masks(full, total, m))
+}
+
+pub fn pvr(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, KtxLib, Bc, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "Kova PVR"
+    p.format = "PVR"
+    if d.len() < 53 { fail bad("Der PVR-Kopf ist unvollständig") }
+    if le32(d, 0) == 52 {
+        pvr_old(d, want, mut p)?
+        return
+    }
+    let big = d[0] == 3
+    p.premultiplied = u32of(d, 4, big) & 2 != 0
+    // Swapped as one 64 bit number, so the halves trade places.
+    let lo = if big { be32(d, 12) } else { le32(d, 8) }
+    let hi = if big { be32(d, 8) } else { le32(d, 12) }
+    let srgb = u32of(d, 16, big) == 1
+    let astc: u32 = if hi == 0 && lo >= 27 && lo <= 40 { 157 + (lo - 27) * 2 + (if srgb { 1 } else { 0 }) } else { 0 }
+    let found = if astc > 0 { Option.Some(Surface { alpha: true, ..blocks(astc_name(astc), .Bc7) }) } else { pvr_surface(lo, hi, u32of(d, 20, big)) }
+    let .Some(s) = found else { fail variant("PVR mit Pixelformat $lo") }
+    if hi == 0 && (lo == 8 || lo == 10) { p.premultiplied = true }
+    read_level(d, Levels {
+        at: 52 + u32of(d, 48, big).to_u64(), h: max32(u32of(d, 24, big), 1), w: max32(u32of(d, 28, big), 1), deep: max32(u32of(d, 32, big), 1)
+        layers: max32(u32of(d, 36, big), 1), faces: max32(u32of(d, 40, big), 1), mips: u32of(d, 44, big), big, astc
+    }, s, want, mut p)?
+}
+/// Version 2: one format number and a bit count.
+fn pvr_old(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, KtxLib, Bc, Px, std.tasks.Tasks } fails { DecodeError } {
+    let flags = le32(d, 16)
+    let f = flags & 0xFF
+    let m: [u32; 4] = [le32(d, 28), le32(d, 32), le32(d, 36), le32(d, 40)]
+    let found: Option<Surface> = match f {
+        0x10 => vk_surface(2)
+        0x11 => vk_surface(6)
+        0x12 => vk_surface(37)
+        0x13 | 0x02 => vk_surface(4)
+        0x14 | 0x03 => .Some(masks("R5G5B5", 16, [0x7C00, 0x3E0, 0x1F, 0]))
+        0x15 | 0x04 => .Some(bytes_of("R8G8B8", 3, [0, 1, 2, ABSENT]))
+        0x16 | 0x07 => vk_surface(9)
+        0x17 | 0x08 => .Some(Surface { name: "LA8", bits: 16, alpha: true, rows: Rows { op: .Bytes, step: 2, a: [0, 0, 0, 1], ..no_rows() } })
+        0x18 | 0x0C => vk_surface(1000054000)
+        0x19 | 0x0D => vk_surface(1000054001)
+        0x1A | 0x05 => vk_surface(44)
+        0x00 => .Some(masks("A4R4G4B4", 16, [0xF00, 0xF0, 0xF, 0xF000]))
+        0x01 => vk_surface(8)
+        0x20 => vk_surface(133)
+        0x21 | 0x22 => vk_surface(135)
+        0x23 | 0x24 => vk_surface(137)
+        0x36 => .Some(blocks("ETC1_RGB8", .Etc1))
+        _ => if m[0] | m[1] | m[2] != 0 { .Some(masks("Masken", le32(d, 24), m)) } else { .None }
+    }
+    let .Some(s) = found else { fail variant("PVR mit Pixelformat $f") }
+    // Bit 12 marks cube maps, bit 14 volumes. Their count stands in the last field.
+    let n = max32(le32(d, 48), 1)
+    let cube = flags & 0x1000 != 0
+    let deep = flags & 0x4000 != 0
+    let c = Levels { at: 52, h: max32(le32(d, 4), 1), w: max32(le32(d, 8), 1), deep: if deep { n } else { 1 }, layers: if cube || deep { 1 } else { n }, faces: if cube { min32(n, 6) } else { 1 }, mips: le32(d, 12) + 1 }
+    if (cube || n > 1) && !deep {
+        // Here every surface has its own chain of levels.
+        texture_chain(d, 52, s, c.w, c.h, Chain { mips: c.mips, faces: c.faces, layers: c.layers, deep: 1 }, [], want, mut p)?
+        return
+    }
+    read_level(d, c, s, want, mut p)?
+}

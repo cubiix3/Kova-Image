@@ -1,0 +1,276 @@
+namespace kova.codec
+
+/// One picture of an APNG and how it joins the canvas.
+struct Cell { w: u32, h: u32, x: u32, y: u32, us: u64, dispose: u32, over: bool, parts: Vec<(u64, u64)> }
+
+/// A playing animation. `next` composes one full frame after the other.
+pub struct Anim {
+    w: u32
+    h: u32
+    frames: u32
+    /// How often the file wants to be played, 0 for ever.
+    loops: u32
+    d: Vec<u8>
+    kind: Kind
+    /// One entry when the file is a GIF, or a JPEG XL.
+    gif: Vec<Gif> = []
+    jxl: Vec<JxlRun> = []
+    /// The player of libwebp or the decoder of libavif.
+    lib: u64 = 0
+    /// Address and length of the file, which libwebp keeps reading from.
+    pair: Vec<u64> = []
+    /// Time at which the last WebP frame ended, in milliseconds.
+    clock: i32 = 0
+    cells: Vec<Cell> = []
+    /// PNG chunks that all frames share.
+    shared: Vec<u8> = []
+    canvas: Vec<u8> = []
+    at: u64 = 0
+    icc: Vec<u8> = []
+    orient: u32 = 1
+}
+pub layer Player = { kova.sys.Raw, Codecs, kova.image.Kern, kova.image.Cms, std.tasks.Tasks }
+
+/// Browsers show frames without a sensible duration for a tenth of a second, and files rely on that.
+fn paced(us: u64) -> u64 { if us <= 10_000 { 100_000 } else { us } }
+
+const PLAY_JXL: i32 = 64 | 256 | 1024 | 4096
+
+pub fn Anim.open(d: [u8], kind: Kind) -> Anim needs { Player } fails { DecodeError } {
+    let a = Anim { w: 0, h: 0, frames: 0, loops: 0, d: copy_of(d), kind }
+    let want = Want { path: "" }
+    let at = addr(a.d)
+    let n = a.d.len()
+    match kind {
+        .Gif => {
+            let g = Gif.open(d, want.budget)?
+            a.w = g.w
+            a.h = g.h
+            a.frames = g.frames
+            // The file counts repetitions after the first pass.
+            a.loops = if !g.looped { 1 } else if g.loops == 0 { 0 } else { g.loops + 1 }
+            a.gif.push(g)
+        }
+        .Png => a.open_png(d)?
+        .Webp => {
+            let p = Picture {}
+            webp_chunks(d, mut p)
+            a.icc = p.icc
+            a.orient = p.orient
+            a.pair = [at, n]
+            a.lib = webp_player(a.pair)
+            if a.lib == 0 { fail bad("libwebp kann die Animation nicht öffnen") }
+            let q = kova.sys.zeros(36)
+            let _ = WebpLib.anim_info(a.lib, mut q)
+            a.w = le32(q, 0)
+            a.h = le32(q, 4)
+            a.loops = le32(q, 8)
+            a.frames = le32(q, 16)
+        }
+        .Avif => {
+            a.lib = avif_open(at, n, want.threads)?
+            let img = kova.sys.rd64(a.lib, DEC_IMAGE)
+            a.w = kova.sys.rd32(img, 0)
+            a.h = kova.sys.rd32(img, 4)
+            a.orient = avif_turn(img)
+            a.frames = kova.sys.rd32(a.lib, DEC_COUNT)
+            let more = kova.sys.rdi32(a.lib, DEC_REPEAT)
+            a.loops = if more < 0 { 0 } else { more.to_u32().saturating_add(1) }
+        }
+        .Jxl => {
+            a.frames = jxl_frames(d)
+            let s = jxl_open(at, n, PLAY_JXL, want.threads)?
+            // The first event is the header.
+            if JxlLib.step(s.c) != JXL_BASIC || JxlLib.info(s.c, mut s.info) != 0 {
+                jxl_close(s.c, s.pool)
+                fail bad("libjxl kann den Dateikopf nicht lesen")
+            }
+            a.w = le32(s.info, 4)
+            a.h = le32(s.info, 8)
+            a.loops = le32(s.info, 88)
+            JxlLib.rewind(s.c)
+            jxl_feed(s.c, at, n, PLAY_JXL)
+            a.jxl.push(s)
+        }
+        _ => { fail variant("${kind_name(kind)} hat keine Animation") }
+    }
+    if pyramid_bytes(a.w, a.h) > want.budget {
+        a.close()
+        fail DecodeError { kind: .Limit, what: "Die Animation mit ${a.w} x ${a.h} Bildpunkten ist zu groß" }
+    }
+    if a.orient >= 5 {
+        let w = a.w
+        a.w = a.h
+        a.h = w
+    }
+    a
+}
+
+/// Starts again from the first frame.
+pub fn Anim.rewind(mut a: Anim) needs { Player } {
+    a.at = 0
+    a.clock = 0
+    for g in mut a.gif { g.rewind() }
+    for s in a.jxl {
+        JxlLib.rewind(s.c)
+        jxl_feed(s.c, addr(a.d), a.d.len(), PLAY_JXL)
+    }
+    if a.kind is .Webp { WebpLib.anim_reset(a.lib) }
+    if a.kind is .Avif { let _ = AvifLib.reset(a.lib) }
+    if a.kind is .Png { a.canvas = kova.sys.zeros(a.canvas.len()) }
+}
+
+pub fn Anim.close(mut a: Anim) needs { Player } {
+    if a.lib != 0 { if a.kind is .Webp { WebpLib.drop_anim(a.lib) } else { AvifLib.free(a.lib) } }
+    for s in a.jxl { jxl_close(s.c, s.pool) }
+    a.lib = 0
+    a.jxl = []
+    kova.sys.hold(a.pair)
+    kova.sys.hold(a.d)
+}
+
+/// Writes the next frame as straight BGRA, w * h * 4 bytes, and returns how long it stays in microseconds.
+/// None after the last frame, and also where a damaged file can not go on.
+pub fn Anim.next(mut a: Anim, out: u64) -> Option<u64> needs { Player } {
+    let us = a.step(out) catch { _ => { return .None } }
+    if us is .Some(v) { return .Some(paced(v)) }
+    .None
+}
+fn Anim.step(mut a: Anim, out: u64) -> Option<u64> needs { Player } fails { DecodeError } {
+    let want = Want { path: "" }
+    let us: u64 = 0
+    let p = Picture {}
+    if a.gif.len() > 0 {
+        let .Some(t) = a.gif[0].next(a.d) else { return .None }
+        let _ = kova.sys.Win.write8(out, a.gif[0].canvas, a.gif[0].canvas.len())
+        return .Some(t.to_u64() * 10_000)
+    }
+    if a.jxl.len() > 0 {
+        if !jxl_image(mut a.jxl[0], want, mut p)? { return .None }
+        us = a.jxl[0].ticks.to_u64() * 1_000_000 * le32(a.jxl[0].info, 84).to_u64() / most(le32(a.jxl[0].info, 80).to_u64(), 1)
+    }
+    if a.kind is .Avif {
+        if !avif_image(a.lib, want, mut p)? { return .None }
+        us = (std.f64.from_bits(kova.sys.rd64(a.lib, DEC_DURATION)) * 1e6 + 0.5).to_u64()
+    }
+    if a.kind is .Webp {
+        let px: u64 = 0
+        let end: i32 = 0
+        if WebpLib.anim_next(a.lib, mut px, mut end) == 0 || px == 0 { return .None }
+        us = (end - a.clock).to_u64() * 1000
+        a.clock = end
+        a.blank(mut p, want)?
+        let _ = kova.sys.Win.memcpy(p.buf, px, p.stride * p.h.to_u64())
+    }
+    if a.kind is .Png {
+        if a.at >= a.cells.len() { return .None }
+        us = a.cells[a.at].us
+        let undo = a.join(want)?
+        a.at += 1
+        a.blank(mut p, want)?
+        let _ = kova.sys.Win.write8(p.buf, a.canvas, a.canvas.len())
+        a.canvas = undo
+    }
+    // The same way a still takes, so the first frame and the playback have the same colours.
+    kova.image.finish(mut p, want) catch { e => {
+        p.drop_pixels()
+        fail e
+    } }
+    if p.w == a.w && p.h == a.h { let _ = kova.sys.Win.memcpy(out, p.bits, a.w.to_u64() * a.h.to_u64() * 4) }
+    p.drop_pixels()
+    .Some(us)
+}
+/// An empty picture of the canvas size, in stored orientation.
+fn Anim.blank(a: Anim, mut p: Picture, want: Want) needs { kova.sys.Raw } fails { DecodeError } {
+    p.icc = a.icc.clone()
+    p.orient = a.orient
+    p.may_alpha = true
+    let _ = if a.orient >= 5 { p.alloc(a.h, a.w, .Bgra8, want)? } else { p.alloc(a.w, a.h, .Bgra8, want)? }
+}
+
+fn Anim.open_png(mut a: Anim, d: [u8]) fails { DecodeError } {
+    a.w = be32(d, 16)
+    a.h = be32(d, 20)
+    let i: u64 = 33
+    let data = false
+    while i + 12 <= d.len() {
+        let n = be32(d, i).to_u64()
+        let v = clip(d, i + 8, n)
+        if tag(d, i + 4, "IEND") { break }
+        if tag(d, i + 4, "acTL") { a.loops = be32(v, 4) }
+        else if tag(d, i + 4, "eXIf") { a.orient = exif(v).orient }
+        else if tag(d, i + 4, "fcTL") {
+            let den = be16(v, 22).to_u64()
+            a.cells.push(Cell {
+                w: be32(v, 4), h: be32(v, 8), x: be32(v, 12), y: be32(v, 16), us: be16(v, 20).to_u64() * 1_000_000 / (if den == 0 { 100 } else { den }),
+                dispose: u8at(v, 24), over: u8at(v, 25) == 1, parts: []
+            })
+        } else if tag(d, i + 4, "IDAT") || tag(d, i + 4, "fdAT") {
+            // A first picture without fcTL is only for programs that can not play.
+            let skip: u64 = if u8at(d, i + 4) == 'f' { 4 } else { 0 }
+            if a.cells.len() > 0 && v.len() >= skip { a.cells[a.cells.len() - 1].parts.push((i + 8 + skip, v.len() - skip)) }
+            data = true
+        } else if !data { a.shared.push_bytes(clip(d, i, n + 12)) }
+        i += n + 12
+    }
+    if a.cells.len() == 0 || a.w == 0 || a.h == 0 { fail bad("Die PNG-Datei enthält keine Animation") }
+    if pyramid_bytes(a.w, a.h) > 4_294_967_296 { fail DecodeError { kind: .Limit, what: "Die Animation mit ${a.w} x ${a.h} Bildpunkten ist zu groß" } }
+    a.frames = a.cells.len().to_u32()
+    a.canvas = kova.sys.zeros(a.w.to_u64() * a.h.to_u64() * 4)
+}
+
+/// Decodes the current cell onto the canvas and returns the canvas the next cell starts from.
+@overflow(wrap)
+fn Anim.join(mut a: Anim, want: Want) -> Vec<u8> needs { Player } fails { DecodeError } {
+    let c = a.cells[a.at].clone()
+    let (cw, ch) = if a.orient >= 5 { (a.h, a.w) } else { (a.w, a.h) }
+    if c.x.saturating_add(c.w) > cw || c.y.saturating_add(c.h) > ch { fail bad("Ein Einzelbild liegt außerhalb der Fläche") }
+    let s = copy_of(clip(a.d, 0, 33))
+    for i in 0..4u32 {
+        s[(16 + i).to_u64()] = (c.w >> (24 - i * 8)).to_u8()
+        s[(20 + i).to_u64()] = (c.h >> (24 - i * 8)).to_u8()
+    }
+    s.push_bytes(a.shared)
+    for q in c.parts {
+        for i in 0..4u32 { s.push((q.1.to_u32() >> (24 - i * 8)).to_u8()) }
+        s.push_bytes(b"IDAT")
+        s.push_bytes(clip(a.d, q.0, q.1))
+        s.push_bytes([0u8, 0, 0, 0])
+    }
+    s.push_bytes(b"\0\0\0\0IEND\xAE\x42\x60\x82")
+    let p = Picture {}
+    defer p.drop_pixels()
+    png(s, want, mut p)?
+    kova.image.finish(mut p, want)?
+    let before = if c.dispose == 2 && a.at > 0 { a.canvas.clone() } else { [] }
+    let row = cw.to_u64() * 4
+    for y in 0..c.h.to_u64() {
+        for x in 0..c.w.to_u64() {
+            let v = kova.sys.rd32(p.bits, (y * c.w.to_u64() + x) * 4)
+            let k = (c.y.to_u64() + y) * row + (c.x.to_u64() + x) * 4
+            let sa = if p.opaque { 255u32 } else { v >> 24 }
+            let da = a.canvas[k + 3].to_u32()
+            if !c.over || sa == 255 || da == 0 {
+                for i in 0..3u32 { a.canvas[k + i.to_u64()] = (v >> (i * 8)).to_u8() }
+                a.canvas[k + 3] = sa.to_u8()
+            } else if sa > 0 {
+                let u = sa * 255
+                let t = (255 - sa) * da
+                for i in 0..3u32 {
+                    let o = k + i.to_u64()
+                    a.canvas[o] = ((((v >> (i * 8)) & 255) * u + a.canvas[o].to_u32() * t + (u + t) / 2) / (u + t)).to_u8()
+                }
+                a.canvas[k + 3] = ((u + t + 127) / 255).to_u8()
+            }
+        }
+    }
+    if before.len() > 0 { return before }
+    let after = a.canvas.clone()
+    if c.dispose > 0 {
+        for y in 0..c.h.to_u64() {
+            let k = (c.y.to_u64() + y) * row + c.x.to_u64() * 4
+            for i in k..k + c.w.to_u64() * 4 { after[i] = 0 }
+        }
+    }
+    after
+}

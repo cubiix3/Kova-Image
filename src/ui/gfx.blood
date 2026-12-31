@@ -1,0 +1,431 @@
+namespace kova.ui
+
+@derive(Copy) pub struct Box4 { x: f32, y: f32, w: f32, h: f32 }
+pub fn Box4.r(b: Box4) -> f32 { b.x + b.w }
+pub fn Box4.b(b: Box4) -> f32 { b.y + b.h }
+pub fn Box4.has(b: Box4, x: f32, y: f32) -> bool { x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h }
+pub fn Box4.inset(b: Box4, d: f32) -> Box4 { Box4 { x: b.x + d, y: b.y + d, w: b.w - 2.0 * d, h: b.h - 2.0 * d } }
+pub fn at(x: f32, y: f32, w: f32, h: f32) -> Box4 { Box4 { x, y, w, h } }
+fn Box4.f(b: Box4) -> kova.sys.RectF { kova.sys.RectF { l: b.x, t: b.y, r: b.x + b.w, b: b.y + b.h } }
+
+@derive(Copy, Eq) pub enum Align { Left, Center, Right }
+/// Text size in reference pixels (125 %) and weight.
+@derive(Copy, Eq) pub struct Style { size: f32, weight: u32 = 400, wrap: bool = false }
+
+pub extern service D3d {
+    fn device(adapter: u64, kind: u32, sw: u64, flags: u32, levels: u64, n: u32, sdk: u32, mut dev: u64, level: u64, ctx: u64) -> i32 = "D3D11CreateDevice"
+    fn d2d1(kind: u32, @ptr iid: [u8], opts: u64, mut out: u64) -> i32 = "D2D1CreateFactory"
+    fn dwrite(kind: u32, @ptr iid: [u8], mut out: u64) -> i32 = "DWriteCreateFactory"
+}
+
+struct Laid { text: str, layout: u64, w: f32, h: f32 }
+
+pub struct Gfx {
+    dev: u64 = 0
+    dxgi: u64 = 0
+    swap: u64 = 0
+    d2f: u64 = 0
+    d2d: u64 = 0
+    dc: u64 = 0
+    target: u64 = 0
+    dw: u64 = 0
+    brush: u64 = 0
+    stroke: u64 = 0
+    dots: u64 = 0
+    w: u32 = 0
+    h: u32 = 0
+    /// Pixels per reference pixel. The reference shows 125 % scaling.
+    k: f32 = 1.0
+    software: bool = false
+    light: bool = false
+    adapter: str = ""
+    family: str = "Segoe UI Variable Text"
+    formats: Vec<(f32, u32, bool, u64)> = []
+    texts: Map<str, Laid> = Map.new()
+    icons: Map<str, u64> = Map.new()
+    checker: u64 = 0
+    checker_dark: bool = false
+    depth: u32 = 0
+}
+
+/// Creates the parts that do not depend on a device.
+pub fn Gfx.start(mut g: Gfx) -> bool needs { kova.sys.Raw, D3d } {
+    let _ = D3d.d2d1(0, kova.sys.guid("bb12d362-daee-4b9a-aa1d-14ba401cfa1f"), 0, mut g.d2f)
+    let _ = D3d.dwrite(0, kova.sys.guid("b859ee5a-d838-4b5b-a2e8-1adc7d93db48"), mut g.dw)
+    if g.d2f == 0 || g.dw == 0 { return false }
+    let round = kova.sys.StrokeProps { start: 2, end: 2, dash: 2, join: 2, miter: 10.0, style: 0, offset: 0.0 }
+    let _ = kova.sys.Com.stroke_style(kova.sys.slot(g.d2f, 11), g.d2f, round, 0, 0, mut g.stroke)
+    let _ = kova.sys.Com.stroke_style(kova.sys.slot(g.d2f, 11), g.d2f, kova.sys.StrokeProps { style: 2, start: 0, end: 0, ..round }, 0, 0, mut g.dots)
+    // Windows 10 has no variable Segoe UI.
+    let coll: u64 = 0
+    if kova.sys.Com.font_collection(kova.sys.slot(g.dw, 3), g.dw, mut coll, 0) >= 0 && coll != 0 {
+        let idx: u32 = 0
+        let found: i32 = 0
+        let _ = kova.sys.Com.find_family(kova.sys.slot(coll, 5), coll, kova.sys.wide(g.family), mut idx, mut found)
+        if found == 0 { g.family = "Segoe UI" }
+        kova.sys.release(mut coll)
+    }
+    true
+}
+
+/// A Direct3D device. `software` asks for WARP, which starts about 150 ms faster than a graphics driver.
+pub fn make_device(software: bool) -> u64 needs { D3d } {
+    let dev: u64 = 0
+    let _ = D3d.device(0, if software { 5 } else { 1 }, 0, 0x20, 0, 0, 7, mut dev, 0, 0)
+    dev
+}
+
+/// Attaches a device to the window. The old device, if any, must be detached first.
+pub fn Gfx.attach(mut g: Gfx, dev: u64, hwnd: u64, software: bool) -> bool needs { kova.sys.Raw, D3d } {
+    if dev == 0 { return false }
+    g.dev = dev
+    g.software = software
+    g.dxgi = kova.sys.query(dev, "77db970f-6276-48ba-ba28-070143b4392c")
+    if g.dxgi == 0 { return false }
+    let adapter: u64 = 0
+    let _ = kova.sys.Com.get(kova.sys.slot(g.dxgi, 7), g.dxgi, mut adapter)
+    let desc = kova.sys.zeros(312)
+    let _ = kova.sys.Com.get_buf(kova.sys.slot(adapter, 8), adapter, mut desc)
+    let name: Vec<u16> = []
+    for i in 0..128u64 { name.push(kova.codec.le16(desc, i * 2).to_u16()) }
+    g.adapter = kova.sys.from_wide(name)
+    let factory: u64 = 0
+    let _ = kova.sys.Com.get_iid(kova.sys.slot(adapter, 6), adapter, kova.sys.guid("50c83a1c-e072-4c48-87b0-3630fa36a6d0"), mut factory)
+    let d = kova.sys.SwapDesc { width: 0, height: 0, format: 87, stereo: 0, sample_count: 1, sample_quality: 0, usage: 0x20, count: 2, scaling: 1, effect: 4, alpha: 3, flags: 0 }
+    let hr = kova.sys.Com.create_swap(kova.sys.slot(factory, 15), factory, dev, hwnd, d, 0, 0, mut g.swap)
+    // The window handles its own Alt+Enter.
+    let _ = kova.sys.Com.call_uu(kova.sys.slot(factory, 8), factory, hwnd, 1)
+    kova.sys.release(mut factory)
+    kova.sys.release(mut adapter)
+    if hr < 0 || g.swap == 0 { return false }
+    let _ = kova.sys.Com.call_u32(kova.sys.slot(g.dxgi, 12), g.dxgi, 1)
+    if kova.sys.Com.get_in(kova.sys.slot(g.d2f, 17), g.d2f, g.dxgi, mut g.d2d) < 0 || g.d2d == 0 { return false }
+    if kova.sys.Com.create_dc(kova.sys.slot(g.d2d, 4), g.d2d, 0, mut g.dc) < 0 { return false }
+    if kova.sys.Com.solid(kova.sys.slot(g.dc, 8), g.dc, rgba(0xFFFFFF, 1.0), 0, mut g.brush) < 0 { return false }
+    kova.sys.Com.set_u32(kova.sys.slot(g.dc, 34), g.dc, 2)
+    g.bind()
+}
+
+fn Gfx.bind(mut g: Gfx) -> bool needs { kova.sys.Raw } {
+    let surf: u64 = 0
+    let _ = kova.sys.Com.get_buffer(kova.sys.slot(g.swap, 9), g.swap, 0, kova.sys.guid("cafcb56c-6ac3-4889-bf47-9e23bbd260ec"), mut surf)
+    if surf == 0 { return false }
+    let size = kova.sys.zeros(28)
+    let _ = kova.sys.Com.get_buf(kova.sys.slot(surf, 8), surf, mut size)
+    g.w = kova.codec.le32(size, 0)
+    g.h = kova.codec.le32(size, 4)
+    let p = kova.sys.BitmapProps { format: 87, alpha: 3, dpi_x: 96.0, dpi_y: 96.0, options: 3, pad: 0, ctx: 0 }
+    let hr = kova.sys.Com.bitmap_from_surface(kova.sys.slot(g.dc, 62), g.dc, surf, p, mut g.target)
+    kova.sys.release(mut surf)
+    if hr < 0 { return false }
+    kova.sys.Com.set(kova.sys.slot(g.dc, 74), g.dc, g.target)
+    true
+}
+
+pub fn Gfx.resize(mut g: Gfx, w: u32, h: u32) -> bool needs { kova.sys.Raw } {
+    if g.swap == 0 || w == 0 || h == 0 || (w == g.w && h == g.h) { return true }
+    kova.sys.Com.set(kova.sys.slot(g.dc, 74), g.dc, 0)
+    kova.sys.release(mut g.target)
+    if kova.sys.Com.resize_buffers(kova.sys.slot(g.swap, 13), g.swap, 0, w, h, 0, 0) < 0 { return false }
+    g.bind()
+}
+
+/// Releases everything that belongs to the current device.
+pub fn Gfx.detach(mut g: Gfx) needs { kova.sys.Raw } {
+    if g.dc != 0 { kova.sys.Com.set(kova.sys.slot(g.dc, 74), g.dc, 0) }
+    kova.sys.release(mut g.checker)
+    kova.sys.release(mut g.target)
+    kova.sys.release(mut g.brush)
+    kova.sys.release(mut g.dc)
+    kova.sys.release(mut g.d2d)
+    kova.sys.release(mut g.swap)
+    kova.sys.release(mut g.dxgi)
+    // A flip swap chain lets go of the window only after the context is flushed.
+    if g.dev != 0 {
+        let ctx: u64 = 0
+        kova.sys.Com.get_out(kova.sys.slot(g.dev, 40), g.dev, mut ctx)
+        if ctx != 0 {
+            kova.sys.Com.begin(kova.sys.slot(ctx, 110), ctx)
+            kova.sys.Com.begin(kova.sys.slot(ctx, 111), ctx)
+        }
+        kova.sys.release(mut ctx)
+    }
+    kova.sys.release(mut g.dev)
+}
+
+pub fn rgba(c: u32, a: f32) -> kova.sys.Color {
+    kova.sys.Color { r: (c >> 16 & 255).to_f32() / 255.0, g: (c >> 8 & 255).to_f32() / 255.0, b: (c & 255).to_f32() / 255.0, a }
+}
+/// The light theme is the dark one with its lightness turned around. Black stays: it only dims.
+pub fn Gfx.tone(g: Gfx, c: u32) -> u32 { if g.light && c != 0 { flip(c) } else { c } }
+fn flip(c: u32) -> u32 {
+    let r = (c >> 16 & 255).to_i32()
+    let g = (c >> 8 & 255).to_i32()
+    let b = (c & 255).to_i32()
+    let hi = if r > g { if r > b { r } else { b } } else if g > b { g } else { b }
+    let lo = if r < g { if r < b { r } else { b } } else if g < b { g } else { b }
+    let d = 255 - hi - lo
+    // Large areas end up closer to white than an exact mirror would put them.
+    let up = if hi + lo < 200 { 6 } else { 10 }
+    (lift(r + d, up) << 16) | (lift(g + d, up) << 8) | lift(b + d, up)
+}
+fn lift(v: i32, up: i32) -> u32 { (255 - (255 - v) * up / 10).to_u32() }
+test "light theme keeps the hue" {
+    assert flip(0x191B1E) == 0xEDEFF0
+    assert flip(0xF1F2F4) == 0x0B0C0E
+    assert flip(0x28A9F5) == 0x0A8BD7
+}
+fn Gfx.paint(g: Gfx, c: u32, a: f32) -> u64 needs { kova.sys.Raw } {
+    kova.sys.Com.set_color(kova.sys.slot(g.brush, 8), g.brush, rgba(g.tone(c), a))
+    g.brush
+}
+
+pub fn Gfx.begin(g: Gfx, back: u32) needs { kova.sys.Raw } {
+    kova.sys.Com.begin(kova.sys.slot(g.dc, 48), g.dc)
+    kova.sys.Com.clear(kova.sys.slot(g.dc, 47), g.dc, rgba(g.tone(back), 1.0))
+}
+/// Ends the frame. False means the device is lost.
+pub fn Gfx.finish(g: Gfx, sync: u32) -> bool needs { kova.sys.Raw } {
+    if kova.sys.Com.end_draw(kova.sys.slot(g.dc, 49), g.dc, 0, 0) < 0 { return false }
+    kova.sys.Com.present(kova.sys.slot(g.swap, 8), g.swap, sync, 0) >= 0
+}
+
+pub fn Gfx.fill(g: Gfx, b: Box4, c: u32, a: f32 = 1.0) needs { kova.sys.Raw } {
+    kova.sys.Com.fill_rect(kova.sys.slot(g.dc, 17), g.dc, b.f(), g.paint(c, a))
+}
+pub fn Gfx.round(g: Gfx, b: Box4, rad: f32, c: u32, a: f32 = 1.0) needs { kova.sys.Raw } {
+    kova.sys.Com.fill_round(kova.sys.slot(g.dc, 19), g.dc, kova.sys.RoundedRect { rect: b.f(), rx: rad, ry: rad }, g.paint(c, a))
+}
+/// A border that stays inside `b` and lands on whole pixels.
+pub fn Gfx.border(g: Gfx, b: Box4, rad: f32, c: u32, w: f32 = 1.0) needs { kova.sys.Raw } {
+    let i = b.inset(w / 2.0)
+    kova.sys.Com.draw_round(kova.sys.slot(g.dc, 18), g.dc, kova.sys.RoundedRect { rect: i.f(), rx: rad, ry: rad }, g.paint(c, 1.0), w, 0)
+}
+pub fn Gfx.dotted(g: Gfx, b: Box4, c: u32) needs { kova.sys.Raw } {
+    kova.sys.Com.draw_rect(kova.sys.slot(g.dc, 16), g.dc, b.inset(0.5).f(), g.paint(c, 1.0), 1.0, g.dots)
+}
+pub fn Gfx.line(g: Gfx, x: f32, y: f32, x2: f32, y2: f32, c: u32, w: f32) needs { kova.sys.Raw } {
+    kova.sys.Com.draw_line(kova.sys.slot(g.dc, 15), g.dc, kova.sys.Pt { x, y }, kova.sys.Pt { x: x2, y: y2 }, g.paint(c, 1.0), w, 0)
+}
+pub fn Gfx.disc(g: Gfx, x: f32, y: f32, r: f32, c: u32) needs { kova.sys.Raw } {
+    kova.sys.Com.fill_ellipse(kova.sys.slot(g.dc, 21), g.dc, kova.sys.Ellipse { center: kova.sys.Pt { x, y }, rx: r, ry: r }, g.paint(c, 1.0))
+}
+pub fn Gfx.clip(mut g: Gfx, b: Box4) needs { kova.sys.Raw } {
+    kova.sys.Com.push_clip(kova.sys.slot(g.dc, 45), g.dc, b.f(), 1)
+    g.depth += 1
+}
+pub fn Gfx.unclip(mut g: Gfx) needs { kova.sys.Raw } {
+    if g.depth > 0 {
+        kova.sys.Com.begin(kova.sys.slot(g.dc, 46), g.dc)
+        g.depth -= 1
+    }
+}
+pub fn Gfx.transform(g: Gfx, m: kova.sys.Matrix) needs { kova.sys.Raw } { kova.sys.Com.set_transform(kova.sys.slot(g.dc, 30), g.dc, m) }
+pub const IDENTITY: kova.sys.Matrix = kova.sys.Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, dx: 0.0, dy: 0.0 }
+
+/// Uploads premultiplied BGRA pixels. `opaque` ignores the alpha channel.
+pub fn Gfx.bitmap(g: Gfx, data: u64, pitch: u32, w: u32, h: u32, opaque: bool) -> u64 needs { kova.sys.Raw } {
+    let out: u64 = 0
+    let p = kova.sys.BitmapProps { format: 87, alpha: if opaque { 3 } else { 1 }, dpi_x: 96.0, dpi_y: 96.0, options: 0, pad: 0, ctx: 0 }
+    let _ = kova.sys.Com.create_bitmap(kova.sys.slot(g.dc, 57), g.dc, kova.sys.SizeU { w, h }, data, pitch, p, mut out)
+    out
+}
+pub fn Gfx.update(g: Gfx, bmp: u64, data: u64, pitch: u32, w: u32, h: u32) needs { kova.sys.Raw } {
+    let _ = kova.sys.Com.bitmap_copy(kova.sys.slot(bmp, 10), bmp, kova.sys.RectU { l: 0, t: 0, r: w, b: h }, data, pitch)
+}
+/// `mode`: 0 nearest, 1 linear, 2 cubic, 5 high quality cubic.
+pub fn Gfx.image(g: Gfx, bmp: u64, dst: Box4, src: Box4, mode: u32) needs { kova.sys.Raw } {
+    kova.sys.Com.draw_bitmap(kova.sys.slot(g.dc, 85), g.dc, bmp, dst.f(), 1.0, mode, src.f(), 0)
+}
+/// Fills `b` with a checkerboard that starts at its corner.
+pub fn Gfx.checkers(mut g: Gfx, b: Box4, light: bool) needs { kova.sys.Raw } {
+    if g.checker != 0 && g.checker_dark == light { kova.sys.release(mut g.checker) }
+    if g.checker == 0 {
+        g.checker_dark = !light
+        let n: u64 = 16
+        let px: Vec<u8> = []
+        for y in 0..n {
+            for x in 0..n {
+                let on = (x < n / 2) == (y < n / 2)
+                let v: u8 = if light { if on { 255 } else { 204 } } else if on { 52 } else { 38 }
+                px.push(v)
+                px.push(v)
+                px.push(v)
+                px.push(255)
+            }
+        }
+        let bmp = g.bitmap(kova.sys.Win.addr8(px, 0, 0), 64, 16, 16, true)
+        kova.sys.hold(px)
+        let bp = kova.sys.BrushProps { ex: 1, ey: 1, interp: 0 }
+        let _ = kova.sys.Com.bitmap_brush(kova.sys.slot(g.dc, 66), g.dc, bmp, bp, 0, mut g.checker)
+        kova.sys.release(mut bmp)
+    }
+    g.transform(kova.sys.Matrix { dx: b.x.floor(), dy: b.y.floor(), ..IDENTITY })
+    kova.sys.Com.fill_rect(kova.sys.slot(g.dc, 17), g.dc, at(0.0, 0.0, b.w, b.h).f(), g.checker)
+    g.transform(IDENTITY)
+}
+
+fn Gfx.format(mut g: Gfx, s: Style) -> u64 needs { kova.sys.Raw } {
+    let px = s.size * g.k
+    for (a, w, r, f) in g.formats { if a == px && w == s.weight && r == s.wrap { return f } }
+    let f: u64 = 0
+    let _ = kova.sys.Com.text_format(kova.sys.slot(g.dw, 15), g.dw, kova.sys.wide(g.family), 0, s.weight, 0, 5, px, kova.sys.wide("de-de"), mut f)
+    if !s.wrap {
+        let _ = kova.sys.Com.call_u32(kova.sys.slot(f, 5), f, 1)
+        let sign: u64 = 0
+        let _ = kova.sys.Com.get_in(kova.sys.slot(g.dw, 20), g.dw, f, mut sign)
+        let _ = kova.sys.Com.set_trimming(kova.sys.slot(f, 9), f, [1, 0, 0, 0], sign)
+        kova.sys.release(mut sign)
+    }
+    g.formats.push((px, s.weight, s.wrap, f))
+    f
+}
+fn Gfx.lay(mut g: Gfx, text: str, s: Style, w: f32) -> (u64, f32, f32) needs { kova.sys.Raw } {
+    let key = "${(s.size * g.k * 8.0).to_u32()},${s.weight},${(w * 2.0).to_u32()},$text"
+    if g.texts.get_view_str(key) is .Some(l) { return (l.layout, l.w, l.h) }
+    if g.texts.len() > 1500 { g.forget_texts() }
+    let f = g.format(s)
+    let u = std.utf16.utf8_to_utf16(text)
+    let out: u64 = 0
+    let _ = kova.sys.Com.text_layout(kova.sys.slot(g.dw, 18), g.dw, u, u.len().to_u32(), f, w, 100000.0, mut out)
+    let m = kova.sys.TextMetrics { left: 0.0, top: 0.0, width: 0.0, width_ws: 0.0, height: 0.0, layout_w: 0.0, layout_h: 0.0, bidi: 0, lines: 0 }
+    if out != 0 { let _ = kova.sys.Com.text_metrics(kova.sys.slot(out, 60), out, mut m) }
+    let r = (out, m.width_ws, m.height)
+    let _ = g.texts.put(key, Laid { text: "", layout: out, w: m.width_ws, h: m.height })
+    r
+}
+pub fn Gfx.forget_texts(mut g: Gfx) needs { kova.sys.Raw } {
+    for l in g.texts.values_view() {
+        let o = l.layout
+        kova.sys.release(mut o)
+    }
+    g.texts.clear()
+    for (_, _, _, f) in g.formats {
+        let o = f
+        kova.sys.release(mut o)
+    }
+    g.formats.clear()
+}
+pub fn Gfx.measure(mut g: Gfx, text: str, s: Style) -> f32 needs { kova.sys.Raw } {
+    let (_, w, _) = g.lay(text, s, 100000.0)
+    w.ceil()
+}
+pub fn Gfx.measure_wrapped(mut g: Gfx, text: str, s: Style, w: f32) -> f32 needs { kova.sys.Raw } {
+    let (_, _, h) = g.lay(text, Style { wrap: true, ..s }, w)
+    h.ceil()
+}
+/// Draws one line, vertically centred in `b`, cut with an ellipsis. Returns the used width.
+pub fn Gfx.text(mut g: Gfx, text: str, b: Box4, s: Style, c: u32, align: Align = .Left) -> f32 needs { kova.sys.Raw } {
+    if text.len() == 0 || b.w <= 0.0 { return 0.0 }
+    let full = g.measure(text, s)
+    let (l, w, h) = if full <= b.w { g.lay(text, s, 100000.0) } else { g.lay(text, s, b.w) }
+    if l == 0 { return 0.0 }
+    let used = if w < b.w { w } else { b.w }
+    let x = match align { .Left => b.x, .Center => b.x + (b.w - used) / 2.0, .Right => b.r() - used }
+    let y = b.y + (b.h - h) / 2.0
+    kova.sys.Com.draw_layout(kova.sys.slot(g.dc, 28), g.dc, kova.sys.Pt { x: x.round(), y: y.round() }, l, g.paint(c, 1.0), 0)
+    used
+}
+/// Draws wrapped text from the top of `b`. Returns its height.
+pub fn Gfx.paragraph(mut g: Gfx, text: str, b: Box4, s: Style, c: u32) -> f32 needs { kova.sys.Raw } {
+    let (l, _, h) = g.lay(text, Style { wrap: true, ..s }, b.w)
+    if l != 0 { kova.sys.Com.draw_layout(kova.sys.slot(g.dc, 28), g.dc, kova.sys.Pt { x: b.x.round(), y: b.y.round() }, l, g.paint(c, 1.0), 0) }
+    h.ceil()
+}
+
+/// Builds a path geometry from the small path language of the icons.
+pub fn Gfx.geometry(g: Gfx, path: str, filled: bool) -> u64 needs { kova.sys.Raw } {
+    let geo: u64 = 0
+    let _ = kova.sys.Com.get(kova.sys.slot(g.d2f, 10), g.d2f, mut geo)
+    let sink: u64 = 0
+    let _ = kova.sys.Com.get(kova.sys.slot(geo, 17), geo, mut sink)
+    if sink == 0 { return 0 }
+    let b = std.bytes.of_str(path)
+    let i: u64 = 0
+    let open = false
+    let p = kova.sys.Pt { x: 0.0, y: 0.0 }
+    let kind: u32 = if filled { 0 } else { 1 }
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == ' ' { continue }
+        if (c == 'M' || c == 'O' || c == 'R') && open {
+            kova.sys.Com.end_figure(kova.sys.slot(sink, 8), sink, 0)
+            open = false
+        }
+        if c == 'M' {
+            p = path_point(b, mut i)
+            kova.sys.Com.begin_figure(kova.sys.slot(sink, 5), sink, p, kind)
+            open = true
+        } else if c == 'L' {
+            p = path_point(b, mut i)
+            kova.sys.Com.add_line(kova.sys.slot(sink, 10), sink, p)
+        } else if c == 'H' {
+            p.x = path_number(b, mut i)
+            kova.sys.Com.add_line(kova.sys.slot(sink, 10), sink, p)
+        } else if c == 'V' {
+            p.y = path_number(b, mut i)
+            kova.sys.Com.add_line(kova.sys.slot(sink, 10), sink, p)
+        } else if c == 'C' {
+            let p1 = path_point(b, mut i)
+            let p2 = path_point(b, mut i)
+            p = path_point(b, mut i)
+            kova.sys.Com.add_bezier(kova.sys.slot(sink, 11), sink, kova.sys.BezierSeg { p1, p2, p3: p })
+        } else if c == 'Z' {
+            kova.sys.Com.end_figure(kova.sys.slot(sink, 8), sink, 1)
+            open = false
+        } else if c == 'O' {
+            let m = path_point(b, mut i)
+            let r = path_number(b, mut i)
+            kova.sys.Com.begin_figure(kova.sys.slot(sink, 5), sink, kova.sys.Pt { x: m.x - r, y: m.y }, kind)
+            arc(sink, m.x + r, m.y, r, 1)
+            arc(sink, m.x - r, m.y, r, 1)
+            kova.sys.Com.end_figure(kova.sys.slot(sink, 8), sink, 1)
+        } else if c == 'R' {
+            let o = path_point(b, mut i)
+            let s = path_point(b, mut i)
+            let r = path_number(b, mut i)
+            let x2 = o.x + s.x
+            let y2 = o.y + s.y
+            kova.sys.Com.begin_figure(kova.sys.slot(sink, 5), sink, kova.sys.Pt { x: o.x + r, y: o.y }, kind)
+            kova.sys.Com.add_line(kova.sys.slot(sink, 10), sink, kova.sys.Pt { x: x2 - r, y: o.y })
+            arc(sink, x2, o.y + r, r, 0)
+            kova.sys.Com.add_line(kova.sys.slot(sink, 10), sink, kova.sys.Pt { x: x2, y: y2 - r })
+            arc(sink, x2 - r, y2, r, 0)
+            kova.sys.Com.add_line(kova.sys.slot(sink, 10), sink, kova.sys.Pt { x: o.x + r, y: y2 })
+            arc(sink, o.x, y2 - r, r, 0)
+            kova.sys.Com.add_line(kova.sys.slot(sink, 10), sink, kova.sys.Pt { x: o.x, y: o.y + r })
+            arc(sink, o.x + r, o.y, r, 0)
+            kova.sys.Com.end_figure(kova.sys.slot(sink, 8), sink, 1)
+        }
+    }
+    if open { kova.sys.Com.end_figure(kova.sys.slot(sink, 8), sink, if filled { 1 } else { 0 }) }
+    let _ = kova.sys.Com.call(kova.sys.slot(sink, 9), sink)
+    kova.sys.release(mut sink)
+    geo
+}
+fn arc(sink: u64, x: f32, y: f32, r: f32, large: u32) needs { kova.sys.Raw } {
+    kova.sys.Com.add_arc(kova.sys.slot(sink, 14), sink, kova.sys.ArcSeg { point: kova.sys.Pt { x, y }, size: kova.sys.Pt { x: r, y: r }, rotation: 0.0, sweep: 1, large: 0 })
+}
+fn path_point(b: [u8], mut i: u64) -> kova.sys.Pt {
+    let x = path_number(b, mut i)
+    let y = path_number(b, mut i)
+    kova.sys.Pt { x, y }
+}
+/// Draws an icon centred in `b`, `size` reference pixels wide, with a line of `w` reference pixels.
+pub fn Gfx.icon(mut g: Gfx, i: Icon, b: Box4, size: f32, c: u32, w: f32 = 1.7, solid: bool = false) needs { kova.sys.Raw } {
+    let key = icon_path(i)
+    let geo = if g.icons.get_view(key) is .Some(x) { x.clone() } else { 0u64 }
+    if geo == 0 {
+        geo = g.geometry(icon_path(i), i is .Heart | .Play | .StepBack | .StepOn)
+        let _ = g.icons.put(key, geo)
+    }
+    let s = size * g.k / 24.0
+    let dx = (b.x + (b.w - size * g.k) / 2.0).round()
+    let dy = (b.y + (b.h - size * g.k) / 2.0).round()
+    g.transform(kova.sys.Matrix { a: s, b: 0.0, c: 0.0, d: s, dx, dy })
+    if solid { kova.sys.Com.fill_geometry(kova.sys.slot(g.dc, 23), g.dc, geo, g.paint(c, 1.0), 0) }
+    kova.sys.Com.draw_geometry(kova.sys.slot(g.dc, 22), g.dc, geo, g.paint(c, 1.0), w * g.k / s, g.stroke)
+    g.transform(IDENTITY)
+}
+pub fn Gfx.shape(g: Gfx, geo: u64, c: u32) needs { kova.sys.Raw } { kova.sys.Com.fill_geometry(kova.sys.slot(g.dc, 23), g.dc, geo, g.paint(c, 1.0), 0) }

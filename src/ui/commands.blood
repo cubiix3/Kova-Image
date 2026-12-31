@@ -1,0 +1,184 @@
+namespace kova.ui
+
+@derive(Copy, Eq, Hash)
+pub enum Cmd {
+    Nothing, Open, OpenFolder, Reload, Rename, Delete, Undo, CopyImage, CopyFile, CopyPath, Reveal, OpenWith, Wallpaper, Exit
+    Prev, Next, First, Last, Slideshow, Favorite, NextFavorite
+    ZoomIn, ZoomOut, Fit, FitWidth, FitHeight, Actual, TurnRight, TurnLeft, FlipH, FlipV, Compare
+    Film, Info, Inspector, Fullscreen, Borderless, OnTop, Standard, Extended, Minimal, Developer
+    Rgb, Rgba, Red, Green, Blue, Alpha, Normals, NextChannel, PagePrev, PageNext, FacePrev, FaceNext, Develop
+    Play, SeekBack, SeekOn, StepBack, StepOn, Mute, Louder, Quieter, Loop, Slower, Faster
+    Settings, Shortcuts, About, Errors, Menu, ClearCache, RegisterFiles, UnregisterFiles, RegisterThumbs, UnregisterThumbs, RegisterMenu, UnregisterMenu, DefaultApps, ResetAll, Forget
+}
+pub struct CmdInfo { cmd: Cmd, id: str, name: str, keys: str }
+
+/// Every command that can have a shortcut. Several shortcuts are separated by a comma.
+pub const COMMANDS: [CmdInfo; 67] = [
+    CmdInfo { cmd: .Next, id: "next", name: "Nächste Datei", keys: "Rechts, Bild ab" }
+    CmdInfo { cmd: .Prev, id: "prev", name: "Vorherige Datei", keys: "Links, Bild auf, Rücktaste" }
+    CmdInfo { cmd: .First, id: "first", name: "Erste Datei", keys: "Pos1" }
+    CmdInfo { cmd: .Last, id: "last", name: "Letzte Datei", keys: "Ende" }
+    CmdInfo { cmd: .Slideshow, id: "slideshow", name: "Diashow", keys: "F5" }
+    CmdInfo { cmd: .Open, id: "open", name: "Datei öffnen", keys: "Strg+O" }
+    CmdInfo { cmd: .OpenFolder, id: "open_folder", name: "Ordner öffnen", keys: "Strg+Umschalt+O" }
+    CmdInfo { cmd: .Reload, id: "reload", name: "Neu laden", keys: "Strg+R" }
+    CmdInfo { cmd: .Rename, id: "rename", name: "Umbenennen", keys: "F2" }
+    CmdInfo { cmd: .Delete, id: "delete", name: "In den Papierkorb", keys: "Entf" }
+    CmdInfo { cmd: .Undo, id: "undo", name: "Löschen rückgängig machen", keys: "Strg+Z" }
+    CmdInfo { cmd: .CopyImage, id: "copy_image", name: "Bild kopieren", keys: "Strg+C" }
+    CmdInfo { cmd: .CopyFile, id: "copy_file", name: "Datei kopieren", keys: "Strg+Alt+C" }
+    CmdInfo { cmd: .CopyPath, id: "copy_path", name: "Pfad kopieren", keys: "Strg+Umschalt+C" }
+    CmdInfo { cmd: .Reveal, id: "reveal", name: "Im Explorer anzeigen", keys: "Strg+E" }
+    CmdInfo { cmd: .OpenWith, id: "open_with", name: "Öffnen mit", keys: "" }
+    CmdInfo { cmd: .Wallpaper, id: "wallpaper", name: "Als Desktophintergrund festlegen", keys: "" }
+    CmdInfo { cmd: .Favorite, id: "favorite", name: "Favorit", keys: "Strg+D" }
+    CmdInfo { cmd: .NextFavorite, id: "next_favorite", name: "Nächster Favorit", keys: "" }
+    CmdInfo { cmd: .ZoomIn, id: "zoom_in", name: "Vergrößern", keys: "Plus, Strg+Plus" }
+    CmdInfo { cmd: .ZoomOut, id: "zoom_out", name: "Verkleinern", keys: "Minus, Strg+Minus" }
+    CmdInfo { cmd: .Fit, id: "fit", name: "An Fenster anpassen", keys: "0, Strg+0" }
+    CmdInfo { cmd: .Actual, id: "actual", name: "Originalgröße", keys: "1, Strg+1" }
+    CmdInfo { cmd: .FitWidth, id: "fit_width", name: "An Breite anpassen", keys: "W" }
+    CmdInfo { cmd: .FitHeight, id: "fit_height", name: "An Höhe anpassen", keys: "Umschalt+W" }
+    CmdInfo { cmd: .TurnRight, id: "turn_right", name: "Nach rechts drehen", keys: "R" }
+    CmdInfo { cmd: .TurnLeft, id: "turn_left", name: "Nach links drehen", keys: "Umschalt+R" }
+    CmdInfo { cmd: .FlipH, id: "flip_h", name: "Horizontal spiegeln", keys: "H" }
+    CmdInfo { cmd: .FlipV, id: "flip_v", name: "Vertikal spiegeln", keys: "V" }
+    CmdInfo { cmd: .Compare, id: "compare", name: "Vergleichen", keys: "C" }
+    CmdInfo { cmd: .Film, id: "film", name: "Filmstreifen", keys: "T" }
+    CmdInfo { cmd: .Info, id: "info", name: "Bildinformationen", keys: "I" }
+    CmdInfo { cmd: .Inspector, id: "inspector", name: "Inspektor", keys: "Umschalt+I" }
+    CmdInfo { cmd: .Fullscreen, id: "fullscreen", name: "Vollbild", keys: "F11, F" }
+    CmdInfo { cmd: .Borderless, id: "borderless", name: "Rahmenlose Ansicht", keys: "Umschalt+F11" }
+    CmdInfo { cmd: .OnTop, id: "on_top", name: "Immer im Vordergrund", keys: "Strg+T" }
+    CmdInfo { cmd: .Standard, id: "standard", name: "Standardansicht", keys: "F6" }
+    CmdInfo { cmd: .Extended, id: "extended", name: "Erweiterte Ansicht", keys: "F7" }
+    CmdInfo { cmd: .Minimal, id: "minimal", name: "Minimale Ansicht", keys: "F8" }
+    CmdInfo { cmd: .Developer, id: "developer", name: "Entwickleransicht", keys: "F9" }
+    CmdInfo { cmd: .NextChannel, id: "next_channel", name: "Nächster Farbkanal", keys: "K" }
+    CmdInfo { cmd: .Rgb, id: "rgb", name: "RGB ohne Alpha", keys: "" }
+    CmdInfo { cmd: .Rgba, id: "rgba", name: "RGBA", keys: "" }
+    CmdInfo { cmd: .Red, id: "red", name: "Roter Kanal", keys: "" }
+    CmdInfo { cmd: .Green, id: "green", name: "Grüner Kanal", keys: "" }
+    CmdInfo { cmd: .Blue, id: "blue", name: "Blauer Kanal", keys: "" }
+    CmdInfo { cmd: .Alpha, id: "alpha", name: "Alphakanal", keys: "" }
+    CmdInfo { cmd: .Normals, id: "normals", name: "Normalen-Vorschau", keys: "N" }
+    CmdInfo { cmd: .PagePrev, id: "page_prev", name: "Vorherige Seite oder Mip-Stufe", keys: "Komma" }
+    CmdInfo { cmd: .PageNext, id: "page_next", name: "Nächste Seite oder Mip-Stufe", keys: "Punkt" }
+    CmdInfo { cmd: .FacePrev, id: "face_prev", name: "Vorherige Cubemap-Seite oder Ebene", keys: "Umschalt+Komma" }
+    CmdInfo { cmd: .FaceNext, id: "face_next", name: "Nächste Cubemap-Seite oder Ebene", keys: "Umschalt+Punkt" }
+    CmdInfo { cmd: .Develop, id: "develop", name: "RAW entwickeln", keys: "E" }
+    CmdInfo { cmd: .Play, id: "play", name: "Wiedergabe oder Pause", keys: "Leertaste" }
+    CmdInfo { cmd: .SeekBack, id: "seek_back", name: "5 Sekunden zurück", keys: "Strg+Links" }
+    CmdInfo { cmd: .SeekOn, id: "seek_on", name: "5 Sekunden vor", keys: "Strg+Rechts" }
+    CmdInfo { cmd: .StepBack, id: "step_back", name: "Einzelbild zurück", keys: "Alt+Links" }
+    CmdInfo { cmd: .StepOn, id: "step_on", name: "Einzelbild vor", keys: "Alt+Rechts" }
+    CmdInfo { cmd: .Mute, id: "mute", name: "Stumm", keys: "M" }
+    CmdInfo { cmd: .Louder, id: "louder", name: "Lauter", keys: "Oben" }
+    CmdInfo { cmd: .Quieter, id: "quieter", name: "Leiser", keys: "Unten" }
+    CmdInfo { cmd: .Loop, id: "loop", name: "Wiederholen", keys: "L" }
+    CmdInfo { cmd: .Slower, id: "slower", name: "Langsamer", keys: "Strg+Unten" }
+    CmdInfo { cmd: .Faster, id: "faster", name: "Schneller", keys: "Strg+Oben" }
+    CmdInfo { cmd: .Settings, id: "settings", name: "Einstellungen", keys: "Strg+Komma" }
+    CmdInfo { cmd: .Shortcuts, id: "shortcuts", name: "Tastenkürzel", keys: "F1" }
+    CmdInfo { cmd: .Exit, id: "exit", name: "Beenden", keys: "Strg+W" }
+]
+
+pub const CTRL: u32 = 0x100
+pub const SHIFT: u32 = 0x200
+pub const ALT: u32 = 0x400
+const NAMES: [(str, u32); 22] = [
+    ("Rechts", 0x27), ("Links", 0x25), ("Oben", 0x26), ("Unten", 0x28), ("Bild auf", 0x21), ("Bild ab", 0x22), ("Pos1", 0x24), ("Ende", 0x23), ("Einfg", 0x2D)
+    ("Entf", 0x2E), ("Rücktaste", 8), ("Tab", 9), ("Eingabe", 13), ("Leertaste", 32), ("Plus", 0xBB), ("Minus", 0xBD), ("Komma", 0xBC), ("Punkt", 0xBE)
+    ("Num Plus", 0x6B), ("Num Minus", 0x6D), ("Num Mal", 0x6A), ("Num Geteilt", 0x6F)
+]
+/// Virtual key plus modifier bits, or 0 for an unknown text.
+pub fn key_code(text: str) -> u32 {
+    let code: u32 = 0
+    for part in text.split("+") {
+        let p = part.trim()
+        if p == "Strg" { code = code | CTRL } else if p == "Umschalt" { code = code | SHIFT } else if p == "Alt" { code = code | ALT } else {
+            let k: u32 = 0
+            for (n, v) in NAMES { if n == p { k = v } }
+            let b = std.bytes.of_str(p)
+            if k == 0 && b.len() == 1 && ((b[0] >= 'A' && b[0] <= 'Z') || (b[0] >= '0' && b[0] <= '9')) { k = b[0].to_u32() }
+            if k == 0 && b.len() > 1 && b[0] == 'F' {
+                let n = std.num.parse_u32(p[1..]) ?? 0
+                if n > 0 && n < 25 { k = 0x6F + n }
+            }
+            if k == 0 { return 0 }
+            code = code | k
+        }
+    }
+    if code & 255 == 0 { 0 } else { code }
+}
+pub fn key_name(code: u32) -> str {
+    let s = ""
+    if code & CTRL != 0 { s.push("Strg+") }
+    if code & ALT != 0 { s.push("Alt+") }
+    if code & SHIFT != 0 { s.push("Umschalt+") }
+    let k = code & 255
+    for (n, v) in NAMES { if v == k { return "$s$n" } }
+    if k >= 0x70 && k < 0x88 { return "${s}F${k - 0x6F}" }
+    if (k >= 'A' && k <= 'Z') || (k >= '0' && k <= '9') {
+        s.push_byte(k.to_u8())
+        return s
+    }
+    ""
+}
+pub fn Settings.keys_of(s: Settings, c: CmdInfo) -> str {
+    for (k, v) in s.keys { if k == c.id { return v.clone() } }
+    c.keys.clone()
+}
+/// Key code to command. The number pad follows the main keys.
+pub fn Settings.key_map(s: Settings) -> Map<u32, Cmd> {
+    let m: Map<u32, Cmd> = Map.new()
+    for c in COMMANDS {
+        for part in s.keys_of(c).split(",") {
+            let k = key_code(part.trim())
+            if k != 0 { let _ = m.put(k, c.cmd) }
+        }
+    }
+    m
+}
+pub fn Settings.key_text(s: Settings, cmd: Cmd) -> str {
+    for c in COMMANDS {
+        if c.cmd == cmd {
+            let all = s.keys_of(c)
+            let at = all.find(",") ?? all.len()
+            return all[0..at].clone()
+        }
+    }
+    ""
+}
+pub fn cmd_name(cmd: Cmd) -> str {
+    for c in COMMANDS { if c.cmd == cmd { return c.name.clone() } }
+    match cmd {
+        .ClearCache => "Cache leeren"
+        .RegisterFiles => "Dateizuordnung einrichten"
+        .UnregisterFiles => "Dateizuordnung entfernen"
+        .RegisterThumbs => "Vorschaubilder einrichten"
+        .UnregisterThumbs => "Vorschaubilder entfernen"
+        .RegisterMenu => "Kontextmenü einrichten"
+        .UnregisterMenu => "Kontextmenü entfernen"
+        .DefaultApps => "Standard-Apps in Windows öffnen"
+        .ResetAll => "Alles zurücksetzen"
+        .Forget => "Favoriten und Zustand löschen"
+        .Errors => "Details"
+        .About => "Über Kova Image"
+        .Menu => "Menü"
+        _ => ""
+    }
+}
+
+test "shortcut texts and codes match" {
+    for c in COMMANDS {
+        for part in c.keys.split(",") {
+            let t = part.trim()
+            if t.len() > 0 {
+                assert key_code(t) != 0
+                assert key_code(key_name(key_code(t))) == key_code(t)
+            }
+        }
+    }
+    assert key_code("Strg+Quatsch") == 0
+}

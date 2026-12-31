@@ -1,0 +1,134 @@
+namespace kova.media
+
+/// Turns decoded frames into the BGRA slots the UI shows.
+pub struct Screen {
+    section: u64 = 0
+    bits: u64 = 0
+    /// Size of a slot, and how many there are.
+    w: u32 = 0
+    h: u32 = 0
+    count: u32 = 0
+    /// Rotation and mirroring as an EXIF orientation.
+    orient: u32 = 1
+    peak: f64 = 1000.0
+    sws: u64 = 0
+    dst: u64 = 0
+    tmp: u64 = 0
+    /// Primaries and transfer the tone table was made for.
+    primaries: i32 = 0
+    trc: i32 = 0
+    table: Vec<f32> = []
+}
+
+fn Screen.slot_bytes(s: Screen) -> u64 { s.w.to_u64() * 4 * s.h.to_u64() }
+
+/// Creates the shared slots for pictures of `w` x `h`, shrunk to fit the box.
+fn Screen.allocate(mut s: Screen, w: u32, h: u32, max_w: u32, max_h: u32, still: bool) needs { kova.sys.Raw } fails { kova.codec.DecodeError } {
+    let k = 1.0
+    if max_w > 0 && w > max_w { k = max_w.to_f64() / w.to_f64() }
+    if max_h > 0 && h.to_f64() * k > max_h.to_f64() { k = max_h.to_f64() / h.to_f64() }
+    s.w = at_least_one(w, k)
+    s.h = at_least_one(h, k)
+    let one = s.slot_bytes()
+    // About 200 MB at most, but never fewer than five.
+    let n = 209_715_200 / one
+    s.count = if still { 1 } else if n > 8 { 8 } else if n < 5 { 5 } else { n.to_u32() }
+    let bytes = one * s.count.to_u64()
+    s.section = kova.sys.Win.create_mapping(0xFFFF_FFFF_FFFF_FFFF, 0, 4, (bytes >> 32).to_u32(), bytes.to_u32(), 0)
+    s.bits = if s.section != 0 { kova.sys.Win.map_view(s.section, 6, 0, 0, 0) } else { 0u64 }
+    if s.bits == 0 { fail kova.codec.DecodeError { kind: .Limit, what: "Für die Bildfolge ist nicht genug Speicher frei" } }
+}
+fn at_least_one(n: u32, k: f64) -> u32 {
+    let v = (n.to_f64() * k).round().to_u32()
+    if v == 0 { 1 } else { v }
+}
+fn Screen.close(mut s: Screen) needs { kova.sys.Raw, Ff } {
+    Ff.sws_free(mut s.sws)
+    Ff.frame_free(mut s.dst)
+    if s.tmp != 0 { let _ = kova.sys.Win.vfree(s.tmp, 0, 0x8000) }
+    if s.bits != 0 { let _ = kova.sys.Win.unmap_view(s.bits) }
+    if s.section != 0 { let _ = kova.sys.Win.close(s.section) }
+}
+
+/// Scales, converts and turns `f` into `slot`.
+fn Screen.convert(mut s: Screen, f: u64, slot: u32) -> bool needs { kova.sys.Raw, Ff, Os, Tone, kova.image.Kern, std.tasks.Tasks } {
+    let threads = min(Os.cpus(0xFFFF).to_u64(), 6)
+    if s.sws == 0 {
+        s.sws = Ff.sws_new()
+        kova.sys.wr32(s.sws, X_THREADS, threads.to_u32())
+        s.dst = Ff.frame()
+    }
+    let turned = s.orient >= 5
+    let w = if turned { s.h } else { s.w }
+    let h = if turned { s.w } else { s.h }
+    let n = w.to_u64() * h.to_u64()
+    let out = s.bits + slot.to_u64() * s.slot_bytes()
+    let primaries = kova.sys.rdi32(f, R_PRIMARIES)
+    let trc = kova.sys.rdi32(f, R_TRC)
+    // Only HDR and wide gamut leave the plain path. BT.601 primaries are close enough to BT.709.
+    let toned = trc == 16 || trc == 18 || primaries == 9 || primaries == 12
+    if (toned || s.orient > 1) && s.tmp == 0 {
+        s.tmp = kova.sys.Win.valloc(0, n * 10, 0x3000, 4)
+        if s.tmp == 0 { return false }
+    }
+    let deep = s.tmp + n * 4
+    let flat = if s.orient > 1 { s.tmp } else { out }
+    let d = s.dst
+    if toned {
+        for i in 0..3u64 {
+            kova.sys.wr64(d, i * 8, deep + i * n * 2)
+            kova.sys.wr32(d, R_LINESIZE + i * 4, w * 2)
+        }
+    } else {
+        kova.sys.wr64(d, 0, flat)
+        kova.sys.wr32(d, R_LINESIZE, w * 4)
+    }
+    kova.sys.wr32(d, R_W, w)
+    kova.sys.wr32(d, R_H, h)
+    kova.sys.wr32(d, R_FORMAT, if toned { PIX_GBRP16.to_u32() } else { PIX_BGRA.to_u32() })
+    kova.sys.wr32(d, R_RANGE, 2)
+    // swscale refuses to mix interlaced and progressive.
+    kova.sys.wr32(d, R_FLAGS, kova.sys.rd32(f, R_FLAGS) & 24)
+    kova.sys.wr32(d, R_SPACE, 0)
+    // Equal values and no mastering data keep swscale from adding its own, slow colour mapping.
+    Ff.drop_side_data(f + R_SIDE, f + R_SIDE_N)
+    kova.sys.wr32(d, R_PRIMARIES, primaries.to_u32())
+    kova.sys.wr32(d, R_TRC, trc.to_u32())
+    // Untagged video follows the usual rule: BT.709 from 720 lines or 1280 columns on, else BT.601.
+    if kova.sys.rdi32(f, R_SPACE) == 2 && (kova.sys.rdi32(f, R_W) >= 1280 || kova.sys.rdi32(f, R_H) >= 720) { kova.sys.wr32(f, R_SPACE, 1) }
+    if Ff.sws_run(s.sws, d, f) < 0 { return false }
+    if toned {
+        if s.primaries != primaries || s.trc != trc {
+            s.table = tone_table(primaries, trc, s.peak)
+            s.primaries = primaries
+            s.trc = trc
+        }
+        let t = Os.addr_f32(s.table, 0, 0)
+        let step = (h.to_u64() + threads - 1) / threads * w.to_u64()
+        std.tasks.for_n_unordered(threads, threads) { i =>
+            let a = min(i * step, n)
+            let m = min(step, n - a)
+            Tone.map(deep + a * 2, m, deep + (n + a) * 2, m, deep + (n + a) * 2 + n * 2, m, flat + a * 4, m, t, TABLE)
+        }
+    }
+    if s.orient > 1 {
+        let o = s.orient
+        let step = (s.h.to_u64() + threads - 1) / threads
+        let rows = s.h.to_u64()
+        std.tasks.for_n_unordered(threads, threads) { i =>
+            kova.image.Kern.turn(flat, n, out, n, w, h, o, min(i * step, rows).to_u32(), min((i + 1) * step, rows).to_u32())
+        }
+    }
+    true
+}
+
+/// EXIF orientation of a display matrix (row vectors, 16.16 fixed point).
+fn orientation(m: u64) -> u32 needs { std.Unsafe } {
+    let a = kova.sys.rdi32(m, 0).to_i64()
+    let b = kova.sys.rdi32(m, 4).to_i64()
+    let c = kova.sys.rdi32(m, 12).to_i64()
+    let d = kova.sys.rdi32(m, 16).to_i64()
+    if a.abs() + d.abs() >= b.abs() + c.abs() {
+        if a >= 0 { if d >= 0 { 1 } else { 4 } } else if d >= 0 { 2 } else { 3 }
+    } else if b >= 0 { if c >= 0 { 5 } else { 6 } } else if c >= 0 { 8 } else { 7 }
+}

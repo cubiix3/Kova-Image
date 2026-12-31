@@ -1,0 +1,59 @@
+namespace kova.shell
+
+// All registry access goes to a private key, so the real registration stays untouched.
+test "registering is complete, spares foreign handlers and is fully reversible" {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, Registry } {
+        let play = "Software\\KovaImageTest-${kova.sys.Win.current_pid()}"
+        let key: u64 = 0
+        assert kova.sys.Win.reg_create(HKCU, kova.sys.wide(play), 0, 0, 0, 0xF003F, 0, mut key, 0) == 0
+        assert Registry.redirect(HKCU, key) == 0
+        let ok = try rehearse()
+        let _ = Registry.redirect(HKCU, 0)
+        let _ = kova.sys.Win.reg_close(key)
+        drop_tree(play)
+        assert ok is .Ok(_)
+        assert !exists(HKCU, play)
+    }
+}
+fn rehearse() needs { kova.sys.Raw, Registry } fails { ShellError } {
+    let mine = "C:\\Kova Test\\ü\\kova-image.exe"
+    let alive = "{11111111-0000-0000-0000-000000000001}"
+    let gone = "{11111111-0000-0000-0000-000000000002}"
+    write("$CLASSES\\CLSID\\$alive\\InprocServer32", "", "%SystemRoot%\\System32\\shell32.dll")?
+    write("$CLASSES\\CLSID\\$gone\\InprocServer32", "", "C:\\weg\\weg.dll")?
+    write("$CLASSES\\.qoi\\$HANDLER", "", alive)?
+    write("$CLASSES\\.tga\\$HANDLER", "", gone)?
+    write("$CLASSES\\.webp\\OpenWithProgids", "Other.App", "")?
+    write("$CLASSES\\.webp", "", "Other.App")?
+
+    assert !dead(alive) && dead(gone) && dead("{11111111-0000-0000-0000-000000000003}")
+    for f in [Feature.OpenWith, Feature.Menu] {
+        assert status(f, mine) == .Off
+        let _ = register(f, mine)?
+        assert status(f, mine) == .On
+        assert status(f, "D:\\other.exe") == .Outdated
+        let _ = register(f, mine)?
+        assert status(f, mine) == .On
+    }
+    assert read(HKCU, "$CLASSES\\.webp", "") == .Some("Other.App")
+    assert read(HKCU, "$APP\\shell\\open\\command", "") == .Some("\"$mine\" -- \"%1\"")
+    assert (try register(.Thumbnails, mine)) is .Err(_)
+    assert (try register(.OpenWith, "kova.exe")) is .Err(_)
+
+    // Any library will do for the entries themselves.
+    let n = thumbnails("C:\\Windows\\System32\\shell32.dll")?
+    assert n >= 80
+    assert is_ours("jxl") && is_ours("dds") && is_ours("tga") && !is_ours("qoi")
+    assert thumbnails("C:\\Windows\\System32\\shell32.dll")? == n
+    let _ = unregister(.Thumbnails)?
+    assert read(HKCU, "$CLASSES\\.tga\\$HANDLER", "") == .Some(gone)
+    assert read(HKCU, "$CLASSES\\.tga\\$HANDLER", BEFORE) is .None
+    assert read(HKCU, "$CLASSES\\.qoi\\$HANDLER", "") == .Some(alive)
+    assert !exists(HKCU, CLASS)
+    for f in [Feature.OpenWith, Feature.Menu] {
+        let _ = unregister(f)?
+        assert status(f, mine) == .Off
+    }
+    assert !exists(HKCU, "Software\\Kova") && !exists(HKCU, "$CLASSES\\.jpg") && !exists(HKCU, "$CLASSES\\.jxl") && !exists(HKCU, "$CLASSES\\SystemFileAssociations\\.jpg")
+    assert read(HKCU, "$CLASSES\\.webp\\OpenWithProgids", "Other.App") == .Some("")
+}

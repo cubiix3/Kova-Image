@@ -1,0 +1,324 @@
+namespace kova.media
+
+// `kova --playtest FILE SECONDS [option...]` plays a file in a worker process the way the UI does and
+// prints how punctual the frames were. Sound is muted unless `volume=` says otherwise. Options:
+//   hw  box=WxH  rate=R  loop  seeks=N  quick=N  steps=N  pauses=N  reopen=N  start=S  volume=V
+//   dump=FILE (last frame as BMP)  states (prints every STATE)
+
+pub extern service Probe {
+    fn times(p: u64, mut a: u64, mut b: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes"
+    fn memory(p: u64, @ptr mut out: [u8], n: u32) -> i32 = "K32GetProcessMemoryInfo"
+    fn handles(p: u64, mut n: u32) -> i32 = "GetProcessHandleCount"
+}
+
+struct Rig {
+    base: u64
+    port: kova.ipc.Port
+    process: u64
+    section: u64 = 0
+    view: u64 = 0
+    w: u32 = 0
+    h: u32 = 0
+    held: i64 = - 1
+    stamp: u32 = 0
+    print_states: bool = false
+    frames: Vec<(f64, f64, u32)> = []
+    states: u64 = 0
+    ended: bool = false
+    pos: f64 = 0.0
+    failed: bool = false
+}
+
+pub fn playtest(args: [str]) needs { kova.sys.Raw, Media, Probe, std.sys.Stdio, std.sys.Fs } {
+    let path = args[0].clone()
+    let span = real(args[1])
+    let r = spawn()
+    r.print_states = has(args, "states")
+    let rounds = num(args, "reopen", 1.0).to_u64()
+    for round in 0..rounds {
+        r.stamp += 1
+        r.frames.clear()
+        r.ended = false
+        let o = kova.ipc.Out {}
+        o.u(kova.ipc.PLAY)
+        o.u(r.stamp)
+        o.s(path)
+        o.f(num(args, "volume", 0.0))
+        o.u(0)
+        o.u(if has(args, "loop") { 1 } else { 0 })
+        o.u(if has(args, "paused") { 0 } else { 1 })
+        o.f(num(args, "start", 0.0))
+        o.f(num(args, "rate", 1.0))
+        let (bw, bh) = box_of(opt(args, "box") ?? "")
+        o.u(bw)
+        o.u(bh)
+        o.u(if has(args, "hw") { 1 } else { 0 })
+        let t0 = seconds()
+        r.send(o.b)
+        r.run_for(span, 1)
+        if r.frames.len() > 0 && round == 0 { say("erstes Bild nach ${ms(r.frames[0].0 - t0)} ms") }
+        if r.failed { break }
+        if round + 1 == rounds || round % 10 == 0 { r.usage("Durchgang ${round + 1}") }
+    }
+    if rounds == 1 && !r.failed {
+        r.pacing(num(args, "rate", 1.0))
+        r.actions(num(args, "seeks", 0.0).to_u64(), num(args, "quick", 0.0).to_u64(), num(args, "steps", 0.0).to_u64(), num(args, "pauses", 0.0).to_u64())
+        r.usage("Ende")
+    }
+    if opt(args, "dump") is .Some(file) { r.dump(file) }
+    let o = kova.ipc.Out {}
+    o.u(kova.ipc.STOP)
+    o.u(r.stamp)
+    r.send(o.b)
+    kova.sys.wr32(r.base, 12, 1)
+    let _ = kova.sys.Win.set_event(r.port.ev_req)
+    let t1 = seconds()
+    let w = kova.sys.Win.wait(r.process, 5000)
+    say(if w == 0 { "Ende des Prozesses nach ${ms(seconds() - t1)} ms" } else { "FEHLER: der Prozess hängt" })
+    if w != 0 { let _ = kova.sys.Win.terminate(r.process, 1) }
+}
+fn has(args: [str], n: str) -> bool { opt(args, n) is .Some(_) }
+fn num(args: [str], n: str, d: f64) -> f64 { match opt(args, n) { .Some(v) => real(v), .None => d } }
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+fn ms(s: f64) -> str { std.text.fmt_f64_fixed(s * 1000.0, 2) }
+fn opt(args: [str], name: str) -> Option<str> {
+    for a in args {
+        if a == name { return .Some("") }
+        if std.text.starts_with(a, "$name=") { return .Some(a[name.len() + 1..].clone()) }
+    }
+    .None
+}
+fn real(s: str) -> f64 {
+    let p = std.text.split(s, ".")
+    let v = (std.text.parse_u64(p[0]) ?? 0).to_f64()
+    if p.len() < 2 { v } else { v + (std.text.parse_u64(p[1]) ?? 0).to_f64() / 10.0f64.pow(p[1].len().to_f64()) }
+}
+fn box_of(s: str) -> (u32, u32) {
+    let p = std.text.split(s, "x")
+    if p.len() != 2 { return (1920, 1080) }
+    (real(p[0]).to_u32(), real(p[1]).to_u32())
+}
+
+fn spawn() -> Rig needs { kova.sys.Raw } {
+    let sa = kova.sys.SecurityAttributes { len: 24, descriptor: 0, inherit: 1 }
+    let sec = kova.sys.Win.create_mapping_sa(0xFFFF_FFFF_FFFF_FFFF, sa, 4, 0, kova.ipc.SIZE.to_u32(), 0)
+    let base = kova.sys.Win.map_view(sec, 6, 0, 0, 0)
+    let req = kova.sys.Win.create_event_sa(sa, 0, 0, 0)
+    let rep = kova.sys.Win.create_event_sa(sa, 0, 0, 0)
+    let ack = kova.sys.Win.create_event_sa(sa, 0, 0, 0)
+    let me = kova.sys.Win.current_process()
+    let parent: u64 = 0
+    let _ = kova.sys.Win.duplicate(me, me, me, mut parent, 0, 1, 2)
+    let exe = kova.sys.units(32768)
+    let _ = kova.sys.Win.module_file(0, mut exe, 32768)
+    let cmd = kova.sys.wide("\"${kova.sys.from_wide(exe)}\" --worker $sec $req $rep $ack $parent")
+    let si = kova.sys.StartupInfoEx { base: kova.sys.StartupInfo { cb: 104, reserved: 0, desktop: 0, title: 0, x: 0, y: 0, xs: 0, ys: 0, xc: 0, yc: 0, fill: 0, flags: 0, show: 0, cb2: 0, reserved2: 0, h_in: 0, h_out: 0, h_err: 0 }, attrs: 0 }
+    let pi = kova.sys.ProcessInfo { process: 0, thread: 0, pid: 0, tid: 0 }
+    let _ = kova.sys.Win.create_process(0, cmd, 0, 0, 1, 0, 0, 0, si, mut pi)
+    Rig { base, port: kova.ipc.Port { base, ev_req: req, ev_rep: rep, ev_ack: ack, parent }, process: pi.process }
+}
+fn Rig.send(mut r: Rig, m: Vec<u8>) needs { kova.sys.Raw, Media, std.sys.Stdio } {
+    let t = seconds()
+    while !kova.ipc.post(r.base, r.port.ev_req, m) {
+        r.pump(1)
+        if seconds() - t > 5.0 {
+            say("FEHLER: der Worker nimmt keine Befehle an")
+            return
+        }
+    }
+}
+fn Rig.command(mut r: Rig, kind: u32, a: Option<f64>, b: Option<u32>) needs { kova.sys.Raw, Media, std.sys.Stdio } {
+    let o = kova.ipc.Out {}
+    o.u(kind)
+    o.u(r.stamp)
+    if a is .Some(v) { o.f(v) }
+    if b is .Some(v) { o.u(v) }
+    r.send(o.b)
+}
+/// Waits up to `span` ms and takes every reply.
+fn Rig.pump(mut r: Rig, span: u32) needs { kova.sys.Raw, Media, std.sys.Stdio } {
+    let _ = kova.sys.Win.wait(r.port.ev_rep, span)
+    let t = seconds()
+    while kova.ipc.take(r.base, r.port.ev_ack) is .Some(m) {
+        let i = kova.ipc.In { b: m.clone() }
+        let kind = i.u()
+        let mine = i.u() == r.stamp
+        match kind {
+            kova.ipc.MEDIA => {
+                let line = "MEDIA Typ ${i.u()} ${i.u()}x${i.u()} ${i.f()} s ${i.f()} fps Titel '${i.s()}' Interpret '${i.s()}' Album '${i.s()}'"
+                for _ in 0..i.u() { line.push(" | ${i.s()}: ${i.s()}") }
+                if r.stamp == 1 { say(line) }
+            }
+            kova.ipc.POOL => {
+                if r.view != 0 {
+                    let _ = kova.sys.Win.unmap_view(r.view)
+                    let _ = kova.sys.Win.close(r.section)
+                }
+                for k in 0..8u64 { kova.ipc.slot_free(r.base, r.port.ev_ack, k) }
+                r.held = - 1
+                let h: u64 = 0
+                let _ = kova.sys.Win.duplicate(r.process, i.q(), kova.sys.Win.current_process(), mut h, 0, 0, 2)
+                r.section = h
+                r.view = kova.sys.Win.map_view(h, 4, 0, 0, 0)
+                r.w = i.u()
+                r.h = i.u()
+                if r.stamp == 1 { say("POOL ${r.w}x${r.h} x ${i.u()}") }
+            }
+            kova.ipc.FRAME => {
+                let slot = i.u()
+                let pos = i.f()
+                if mine { r.frames.push((t, pos, i.u())) }
+                if r.held >= 0 && r.held != slot.to_i64() { kova.ipc.slot_free(r.base, r.port.ev_ack, r.held.to_u64()) }
+                r.held = slot.to_i64()
+            }
+            kova.ipc.STATE => {
+                r.states += 1
+                r.pos = i.f()
+                let d = i.f()
+                let paused = i.u()
+                r.ended = i.u() != 0
+                let slow = i.u()
+                if r.print_states { say("STATE ${ms(t)} pos ${r.pos} von $d pause $paused ende ${r.ended} puffert $slow") }
+            }
+            kova.ipc.FAILED => {
+                say("FAILED ${i.u()}: ${i.s()}")
+                r.failed = true
+            }
+            _ => {}
+        }
+    }
+}
+fn Rig.run_for(mut r: Rig, span: f64, step: u32) needs { kova.sys.Raw, Media, std.sys.Stdio } {
+    let t = seconds()
+    while seconds() - t < span && !r.failed && !r.ended { r.pump(if step > 0 { 50 } else { 1 }) }
+}
+
+/// How far each frame was from its place on the line time = offset + position / rate.
+fn Rig.pacing(r: Rig, rate: f64) needs { std.sys.Stdio } {
+    let n = r.frames.len()
+    if n < 10 {
+        say("$n Bilder")
+        return
+    }
+    let offs: Vec<f64> = []
+    // The first two frames mark the start and not the beat.
+    for i in 2..n { if r.frames[i].1 >= r.frames[i - 1].1 { offs.push(r.frames[i].0 - r.frames[i].1 / rate) } else { break } }
+    let mid = middle(offs)
+    let errs: Vec<f64> = []
+    let top: f64 = 0.0
+    for o in offs {
+        errs.push((o - mid).abs())
+        if (o - mid).abs() > top { top = (o - mid).abs() }
+    }
+    errs.sort_by { a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+    let k = errs.len()
+    let lost: u64 = 0
+    for i in 1..n { if r.frames[i].2 > r.frames[i - 1].2 + 1 { lost += (r.frames[i].2 - r.frames[i - 1].2 - 1).to_u64() } }
+    let q = k / 4
+    say("$n Bilder, ausgelassen $lost, Fehler Median ${ms(errs[k / 2])} ms, P95 ${ms(errs[k * 95 / 100])} ms, max ${ms(top)} ms, Drift ${ms(middle(offs[k - q..k]) - middle(offs[0..q]))} ms")
+}
+fn middle(v: [f64]) -> f64 {
+    let s: Vec<f64> = []
+    for x in v { s.push(x) }
+    s.sort_by { a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+    s[s.len() / 2]
+}
+
+fn Rig.next_frame(mut r: Rig, limit: f64) -> Option<f64> needs { kova.sys.Raw, Media, std.sys.Stdio } {
+    let n = r.frames.len()
+    let t = seconds()
+    while r.frames.len() == n && seconds() - t < limit { r.pump(10) }
+    if r.frames.len() > n { .Some(seconds() - t) } else { .None }
+}
+fn Rig.actions(mut r: Rig, seeks: u64, quick: u64, steps: u64, pauses: u64) needs { kova.sys.Raw, Media, Probe, std.sys.Stdio } {
+    let last = r.frames.len()
+    let far: f64 = 0.0
+    for f in r.frames { if f.1 > far { far = f.1 } }
+    if last == 0 { far = r.pos }
+    if seeks + quick > 0 {
+        r.command(kova.ipc.PAUSE, .None, .Some(1))
+        r.run_for(0.2, 0)
+        let worst: f64 = 0.0
+        let sum: f64 = 0.0
+        let off: f64 = 0.0
+        for i in 0..seeks + quick {
+            let to = far * ((i * 37 + 11) % 100).to_f64() / 100.0
+            r.command(kova.ipc.SEEK, .Some(to), .Some(if i < seeks { 1 } else { 0 }))
+            match r.next_frame(3.0) {
+                .Some(t) => {
+                    sum += t
+                    if t > worst { worst = t }
+                    let d = to - r.frames[r.frames.len() - 1].1
+                    if i < seeks && d.abs() > off { off = d.abs() }
+                }
+                .None => say("FEHLER: kein Bild nach dem Sprung zu $to")
+            }
+        }
+        say("${seeks + quick} Sprünge, Mittel ${ms(sum / (seeks + quick).to_f64())} ms, längster ${ms(worst)} ms, größte Abweichung der genauen ${ms(off)} ms")
+        // A burst like a dragged slider: only the last target counts.
+        for i in 0..40u64 { r.command(kova.ipc.SEEK, .Some(far * i.to_f64() / 40.0), .Some(if i % 2 == 0 { 0 } else { 1 })) }
+        r.command(kova.ipc.SEEK, .Some(far * 0.5), .Some(1))
+        r.run_for(1.0, 0)
+        say("nach dem Ziehen Position ${r.pos}, erwartet ${far * 0.5}, Bild ${if r.frames.len() > 0 { r.frames[r.frames.len() - 1].1 } else { 0.0 }}")
+    }
+    if steps > 0 && r.frames.len() > 0 {
+        r.command(kova.ipc.PAUSE, .None, .Some(1))
+        r.run_for(0.3, 0)
+        let a = r.frames[r.frames.len() - 1].2
+        for _ in 0..steps {
+            r.command(kova.ipc.STEP, .None, .Some(1))
+            let _ = r.next_frame(2.0)
+        }
+        let b = r.frames[r.frames.len() - 1].2
+        for _ in 0..steps {
+            r.command(kova.ipc.STEP, .None, .Some(0xFFFF_FFFF))
+            let _ = r.next_frame(2.0)
+        }
+        say("$steps Einzelbilder: $a vor nach $b, zurück nach ${r.frames[r.frames.len() - 1].2}")
+    }
+    for _ in 0..pauses {
+        r.command(kova.ipc.PAUSE, .None, .Some(1))
+        r.run_for(0.15, 0)
+        r.command(kova.ipc.PAUSE, .None, .Some(0))
+        r.run_for(0.25, 0)
+    }
+    if seeks + quick + steps + pauses > 0 {
+        r.command(kova.ipc.PAUSE, .None, .Some(1))
+        r.run_for(0.5, 0)
+        let before = r.cpu()
+        r.run_for(1.0, 1)
+        say("CPU in 1 s Pause ${ms(r.cpu() - before)} ms")
+    }
+}
+fn Rig.cpu(r: Rig) -> f64 needs { Probe } {
+    let a: u64 = 0
+    let b: u64 = 0
+    let k: u64 = 0
+    let u: u64 = 0
+    let _ = Probe.times(r.process, mut a, mut b, mut k, mut u)
+    (k + u).to_f64() / 10_000_000.0
+}
+fn Rig.usage(r: Rig, what: str) needs { Probe, std.sys.Stdio } {
+    let m = kova.sys.zeros(80)
+    let _ = Probe.memory(r.process, mut m, 80)
+    let h: u32 = 0
+    let _ = Probe.handles(r.process, mut h)
+    say("$what: CPU ${ms(r.cpu())} ms, privat ${kova.codec.le64(m, 72) / 1024} KB, $h Handles, ${r.states} STATE")
+}
+/// The last announced frame as a 32 bit BMP.
+fn Rig.dump(r: Rig, file: str) needs { kova.sys.Raw, std.sys.Fs } {
+    if r.view == 0 || r.held < 0 { return }
+    let n = r.w.to_u64() * r.h.to_u64() * 4
+    let b: Vec<u8> = []
+    b.push_bytes([66, 77])
+    b.push_u32_le((n + 54).to_u32())
+    b.push_u32_le(0)
+    b.push_u32_le(54)
+    b.push_u32_le(40)
+    b.push_u32_le(r.w)
+    b.push_u32_le(0u32.wrapping_sub(r.h))
+    b.push_bytes([1, 0, 32, 0])
+    for _ in 0..6u64 { b.push_u32_le(0) }
+    b.push_bytes(kova.sys.bytes_at(r.view + r.held.to_u64() * n, n))
+    std.sys.Fs.write(file, b) catch { _ => {} }
+}

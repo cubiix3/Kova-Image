@@ -1,0 +1,188 @@
+namespace kova.codec
+
+pub extern service OpjLib {
+    fn codec(kind: i32) -> u64 = "opj_create_decompress"
+    fn drop_codec(c: u64) = "opj_destroy_codec"
+    fn defaults(@ptr mut p: [u8]) = "opj_set_default_decoder_parameters"
+    fn setup(c: u64, @ptr mut p: [u8]) -> i32 = "opj_setup_decoder"
+    fn threads(c: u64, n: i32) -> i32 = "opj_codec_set_threads"
+    fn strict(c: u64, on: i32) -> i32 = "opj_decoder_set_strict_mode"
+    fn stream(size: u64, input: i32) -> u64 = "opj_stream_create"
+    fn drop_stream(s: u64) = "opj_stream_destroy"
+    fn on_read(s: u64, f: u64) = "opj_stream_set_read_function"
+    fn on_skip(s: u64, f: u64) = "opj_stream_set_skip_function"
+    fn on_seek(s: u64, f: u64) = "opj_stream_set_seek_function"
+    fn user(s: u64, p: u64, free: u64) = "opj_stream_set_user_data"
+    fn user_len(s: u64, n: u64) = "opj_stream_set_user_data_length"
+    fn head(s: u64, c: u64, mut img: u64) -> i32 = "opj_read_header"
+    fn decode(c: u64, s: u64, img: u64) -> i32 = "opj_decode"
+    fn finish(c: u64, s: u64) -> i32 = "opj_end_decompress"
+    fn drop_image(i: u64) = "opj_image_destroy"
+}
+pub layer Opj = { OpjLib, Hooks }
+
+/// Size, wavelet levels and position of the codestream inside the file.
+fn codestream(d: [u8]) -> u64 {
+    if be32(d, 0) == 0xFF4F_FF51 { return 0 }
+    let i: u64 = 0
+    while i + 8 <= d.len() {
+        let n = be32(d, i).to_u64()
+        let head: u64 = if n == 1 { 16 } else { 8 }
+        if tag(d, i + 4, "jp2c") { return i + head }
+        if n == 1 { n = be64(d, i + 8) }
+        if n < 8 || n > d.len() { break }
+        i += n
+    }
+    d.len()
+}
+fn wavelet_levels(d: [u8], at: u64) -> u32 {
+    let i = at + 2
+    while i + 4 <= d.len() && d[i] == 0xFF {
+        if d[i + 1] == 0x52 { return min32(u8at(d, i + 9), 32) }
+        i += 2 + be16(d, i + 2).to_u64()
+    }
+    0
+}
+
+pub fn jp2(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Px, Opj, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "OpenJPEG"
+    p.format = "JPEG 2000"
+    let start = codestream(d)
+    let raw = start == 0
+    let siz = start + 2
+    p.src_w = be32(d, siz + 6).saturating_sub(be32(d, siz + 14))
+    p.src_h = be32(d, siz + 10).saturating_sub(be32(d, siz + 18))
+    if p.src_w == 0 || p.src_h == 0 { fail bad("JPEG 2000 ohne gültigen Datenstrom") }
+    let levels = wavelet_levels(d, start)
+    let reduce: u32 = 0
+    if want.side > 0 {
+        while reduce < levels && max32(p.src_w, p.src_h) >> (reduce + 1) >= want.side { reduce += 1 }
+    }
+    if pyramid_bytes(max32(p.src_w >> reduce, 1), max32(p.src_h >> reduce, 1)) > want.budget { fail DecodeError { kind: .Limit, what: "Das Bild mit ${p.src_w} x ${p.src_h} Bildpunkten ist zu groß" } }
+    p.reduced = reduce > 0
+    let m = memory(d)
+    defer kova.sys.hold(m)
+    let c = OpjLib.codec(if raw { 0 } else { 2 })
+    let s = OpjLib.stream(1_048_576, 1)
+    if c == 0 || s == 0 { fail DecodeError { kind: .Decoder, what: "OpenJPEG lässt sich nicht starten" } }
+    defer OpjLib.drop_codec(c)
+    defer OpjLib.drop_stream(s)
+    // opj_dparameters_t of OpenJPEG 2.5: 8252 bytes, cp_reduce comes first.
+    let par = kova.sys.zeros(8252)
+    OpjLib.defaults(mut par)
+    par[0] = reduce.to_u8()
+    OpjLib.on_read(s, Hooks.opj_read().raw())
+    OpjLib.on_skip(s, Hooks.opj_skip().raw())
+    OpjLib.on_seek(s, Hooks.opj_seek().raw())
+    OpjLib.user(s, m.at(), 0)
+    OpjLib.user_len(s, d.len())
+    let _ = OpjLib.setup(c, mut par)
+    let _ = OpjLib.threads(c, want.threads.to_i32())
+    let _ = OpjLib.strict(c, 0)
+    let img: u64 = 0
+    if OpjLib.head(s, c, mut img) == 0 || img == 0 { fail bad("OpenJPEG kann den Dateikopf nicht lesen") }
+    defer OpjLib.drop_image(img)
+    if OpjLib.decode(c, s, img) == 0 { fail bad("OpenJPEG kann die Bilddaten nicht lesen") }
+    if OpjLib.finish(c, s) == 0 { p.note("Der Datenstrom ist unvollständig") }
+    jp2_pixels(img, want, mut p)?
+}
+
+// opj_image_t and opj_image_comp_t of OpenJPEG 2.5 on 64 bit.
+fn jp2_pixels(img: u64, want: Want, mut p: Picture) needs { kova.sys.Raw, Px, std.tasks.Tasks } fails { DecodeError } {
+    let n = kova.sys.rd32(img, 16)
+    let space = kova.sys.rd32(img, 20)
+    let comps = kova.sys.rd64(img, 24)
+    if n == 0 || comps == 0 { fail bad("JPEG 2000 ohne Bildkomponenten") }
+    let w = kova.sys.rd32(comps, 8)
+    let h = kova.sys.rd32(comps, 12)
+    let icc = kova.sys.rd64(img, 32)
+    if icc != 0 { p.icc = kova.sys.bytes_at(icc, kova.sys.rd32(img, 40).to_u64()) }
+    let alpha: u32 = ABSENT
+    let even = true
+    for i in 0..n {
+        let c = comps + i.to_u64() * 64
+        if kova.sys.rd64(c, 48) == 0 { fail bad("JPEG 2000: Eine Bildkomponente fehlt") }
+        let a = kova.sys.rd16(c, 56)
+        if a != 0 && alpha == ABSENT { alpha = i }
+        if a == 2 { p.premultiplied = true }
+        if kova.sys.rd32(c, 8) != w || kova.sys.rd32(c, 12) != h { even = false }
+    }
+    let colours = if alpha == ABSENT { n } else { alpha }
+    // Files without channel definitions still use the usual orders.
+    if alpha == ABSENT && (n == 2 || (n == 4 && space != 5)) {
+        alpha = n - 1
+        colours = n - 1
+    }
+    p.may_alpha = alpha != ABSENT
+    p.depth = kova.sys.rd32(comps, 24)
+    let ycc = colours == 3 && (space == 3 || space == 4 || !even)
+    let cmyk = space == 5 && n >= 4
+    p.space = if cmyk { "CMYK" } else if ycc { "YCbCr" } else if colours < 3 { "Graustufen" } else { "RGB" }
+    p.variant = "${p.depth} Bit ${p.space}${if p.may_alpha { " mit Alpha" } else { "" }}"
+    if ycc || !even {
+        jp2_mixed(comps, colours, alpha, w, h, ycc, want, mut p)?
+        return
+    }
+    let deep = p.depth > 8 && !cmyk
+    let at = p.alloc(w, h, if cmyk { .Cmyk8 } else if deep { .Rgba16 } else { .Bgra8 }, want)?
+    let full: f32 = if deep { 65535.0 } else { 255.0 }
+    for i in 0..4u32 {
+        let from = if cmyk { i } else if i == 3 { alpha } else if colours < 3 { 0 } else { i }
+        // Cmyk8 is C, M, Y, K in memory while slot 0 is the third byte of an 8 bit pixel.
+        let slot = if cmyk && i < 3 { 2 - i } else { i }
+        let a: [u32; 4] = [KEEP, KEEP, KEEP, KEEP]
+        let r = Rows { op: .Samples, w, h, st: w.to_u64() * 4, step: 4, kind: .S32, out: if deep { 8 } else { 4 }, b: [full, full, full, full] }
+        let src = comps
+        if from == ABSENT { a[slot.to_u64()] = ABSENT } else {
+            src = comps + from.to_u64() * 64
+            a[slot.to_u64()] = 0
+            let bits = min32(kova.sys.rd32(src, 24), 31)
+            let k = full / ((1u64 << bits.to_u64()) - 1).to_f32()
+            let up = if kova.sys.rd32(src, 32) != 0 { (1u64 << (bits - 1).to_u64()).to_f32() * k } else { 0.0 }
+            if cmyk {
+                r.k = [- k, - k, - k, - k]
+                r.b = [full - up, full - up, full - up, full - up]
+            } else {
+                r.k = [k, k, k, k]
+                r.b = [up, up, up, up]
+            }
+        }
+        r.a = a
+        paint(at, p.stride, kova.sys.rd64(src, 48), w.to_u64() * h.to_u64() * 4, [], r, want.threads)
+    }
+}
+/// Components of different size or in YCbCr, one pixel at a time.
+@overflow(wrap)
+fn jp2_mixed(comps: u64, colours: u32, alpha: u32, w: u32, h: u32, ycc: bool, want: Want, mut p: Picture) needs { kova.sys.Raw } fails { DecodeError } {
+    let at = p.alloc(w, h, .Bgra8, want)?
+    let use_of: [u32; 4] = if colours >= 3 { [0, 1, 2, alpha] } else { [0, 0, 0, alpha] }
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let v: [f32; 4] = [0.0, 0.0, 0.0, 255.0]
+            for i in 0..4u64 {
+                if use_of[i] == ABSENT { continue }
+                let c = comps + use_of[i].to_u64() * 64
+                let cw = kova.sys.rd32(c, 8).to_u64()
+                let ch = kova.sys.rd32(c, 12).to_u64()
+                if cw == 0 || ch == 0 { continue }
+                let q = kova.sys.rdi32(kova.sys.rd64(c, 48), (y * ch / h.to_u64() * cw + x * cw / w.to_u64()) * 4)
+                let bits = min32(kova.sys.rd32(c, 24), 31).to_u64()
+                let up: i32 = if kova.sys.rd32(c, 32) != 0 { (1u64 << (bits - 1)).to_i32() } else { 0 }
+                v[i] = (q + up).to_f32() * 255.0 / ((1u64 << bits) - 1).to_f32()
+            }
+            if ycc {
+                let cb = v[1] - 128.0
+                let cr = v[2] - 128.0
+                let l = v[0]
+                v[0] = l + 1.402 * cr
+                v[1] = l - 0.344136 * cb - 0.714136 * cr
+                v[2] = l + 1.772 * cb
+            }
+            let o = (y * w.to_u64() + x) * 4
+            kova.sys.wr8(at, o, (v[2] + 0.5).to_u8())
+            kova.sys.wr8(at, o + 1, (v[1] + 0.5).to_u8())
+            kova.sys.wr8(at, o + 2, (v[0] + 0.5).to_u8())
+            kova.sys.wr8(at, o + 3, (v[3] + 0.5).to_u8())
+        }
+    }
+}

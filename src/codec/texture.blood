@@ -1,0 +1,238 @@
+namespace kova.codec
+
+@derive(Copy, Eq)
+pub enum Block { None, Bc1, Bc2, Bc3, Bc4, Bc4s, Bc5, Bc5s, Bc6u, Bc6s, Bc7, Etc1, Etc2, Etc2a1, Etc2a8, EacR, EacRs, EacRg, EacRgs, Pvrtc2, Pvrtc4 }
+
+/// Bcdec works on one 4x4 block. Its destination pitch is in bytes, for floats in values.
+pub shareable extern service Bc {
+    fn bc1(s: u64, d: u64, pitch: i32) = "bcdec_bc1"
+    fn bc2(s: u64, d: u64, pitch: i32) = "bcdec_bc2"
+    fn bc3(s: u64, d: u64, pitch: i32) = "bcdec_bc3"
+    fn bc4(s: u64, d: u64, pitch: i32, signed: i32) = "bcdec_bc4"
+    fn bc5(s: u64, d: u64, pitch: i32, signed: i32) = "bcdec_bc5"
+    fn bc6(s: u64, d: u64, pitch: i32, signed: i32) = "bcdec_bc6h_float"
+    fn bc7(s: u64, d: u64, pitch: i32) = "bcdec_bc7"
+}
+
+/// A texel layout: either 4x4 blocks or rows the kernels read directly.
+pub struct Surface {
+    name: str
+    block: Block = .None
+    /// Bits per texel of the plain layouts.
+    bits: u32 = 0
+    rows: Rows
+    alpha: bool = false
+    signed: bool = false
+    integer: bool = false
+}
+fn no_rows() -> Rows { Rows { op: .Same, w: 0, h: 0, st: 0 } }
+
+pub fn blocks(name: str, b: Block) -> Surface {
+    let alpha = b is .Bc1 | .Bc2 | .Bc3 | .Bc7 | .Etc2a1 | .Etc2a8 | .Pvrtc2 | .Pvrtc4
+    Surface { name: name.clone(), block: b, rows: no_rows(), alpha, signed: b is .Bc4s | .Bc5s | .EacRs | .EacRgs }
+}
+pub fn masks(name: str, bits: u32, m: [u32; 4]) -> Surface {
+    Surface { name: name.clone(), bits, rows: Rows { op: .Fields, bits, a: m, ..no_rows() }, alpha: m[3] != 0 }
+}
+pub fn bytes_of(name: str, step: u32, a: [u32; 4]) -> Surface {
+    Surface { name: name.clone(), bits: step * 8, rows: Rows { op: .Bytes, step, a, ..no_rows() }, alpha: a[3] != ABSENT }
+}
+/// `n` equal samples: grey, red and green, RGB or RGBA. White is the largest value of the type.
+pub fn numbers(name: str, kind: Num, n: u32, integer: bool) -> Surface {
+    let s = kind.size().to_u32()
+    let float = kind is .F16 | .F32 | .F64
+    let signed = kind is .S8 | .S16 | .S32
+    let max: f32 = match kind { .U8 => 255.0, .S8 => 127.0, .U16 => 65535.0, .S16 => 32767.0, .U32 => 4294967295.0, .S32 => 2147483647.0, _ => 1.0 }
+    let full: f32 = if float { 1.0 } else { 255.0 }
+    let k = if signed { full / 2.0 / max } else { full / max }
+    let off: f32 = if signed { full / 2.0 } else { 0.0 }
+    let a: [u32; 4] = [0, if n == 1 { 0 } else { s }, if n == 1 { 0 } else if n == 2 { ABSENT } else { 2 * s }, if n == 4 { 3 * s } else { ABSENT }]
+    Surface {
+        name: name.clone(), bits: n * s * 8, alpha: n == 4, signed, integer,
+        rows: Rows {
+            op: .Samples, step: n * s, kind, out: if float { 16 } else { 4 }, a,
+            k: [k, k, k, full / max], b: [off, off, if n == 2 { 0.0 } else { off }, if n == 4 { 0.0 } else { full }], ..no_rows()
+        }
+    }
+}
+
+pub fn Surface.block_bytes(s: Surface) -> u64 {
+    match s.block { .None => 0, .Bc1 | .Bc4 | .Bc4s | .Etc1 | .Etc2 | .Etc2a1 | .EacR | .EacRs | .Pvrtc2 | .Pvrtc4 => 8, _ => 16 }
+}
+pub fn Surface.pitch(s: Surface, w: u32) -> u64 {
+    let n = w.to_u64()
+    if s.block is .Pvrtc2 { return pvrtc_side(w, 16) / 8 * 8 }
+    if s.block is .Pvrtc4 { return pvrtc_side(w, 8) / 4 * 8 }
+    if !(s.block is .None) { return (n + 3) / 4 * s.block_bytes() }
+    if s.rows.op is .Yuv422 | .Rgbg { return (n + 1) / 2 * 4 }
+    (n * s.bits.to_u64() + 7) / 8
+}
+pub fn Surface.lines(s: Surface, h: u32) -> u64 {
+    if s.block is .Pvrtc2 | .Pvrtc4 { return pvrtc_side(h, 8) / 4 }
+    if s.block is .None { h.to_u64() } else { (h.to_u64() + 3) / 4 }
+}
+pub fn Surface.bytes(s: Surface, w: u32, h: u32) -> u64 { s.pitch(w).saturating_mul(s.lines(h)) }
+fn pvrtc_side(n: u32, min: u32) -> u64 {
+    let v = min.to_u64()
+    while v < n.to_u64() { v *= 2 }
+    v
+}
+
+/// Reads one surface into the picture. `pitch` is the stored row length in bytes.
+pub fn Surface.read(s: Surface, d: [u8], pitch: u64, w: u32, h: u32, pal: [u32], want: Want, mut p: Picture) needs { kova.sys.Raw, Bc, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.may_alpha = s.alpha || p.may_alpha
+    if s.integer { p.note("Ganzzahlwerte sind auf den vollen Bereich des Typs bezogen dargestellt") }
+    if s.signed { p.note("Vorzeichenbehaftete Werte: -1 ist als 0 und +1 als 255 dargestellt") }
+    if d.len() < s.lines(h).saturating_mul(pitch) - (pitch - s.pitch(w)) { p.note("Die Texturdaten sind unvollständig") }
+    let float = s.block is .Bc6u | .Bc6s || s.rows.op is .Float11 | .Shared9 || s.rows.out == 16
+    let _ = p.alloc(w, h, if float { .LinearF32 } else { .Bgra8 }, want)?
+    if s.block is .None {
+        p.fill(d, pal, Rows { w, h, st: pitch, out: if float { 16 } else { 4 }, ..s.rows }, want)
+        return
+    }
+    if s.block is .Pvrtc2 | .Pvrtc4 {
+        let soft = kova.sys.zeros(w.to_u64() * h.to_u64() * 4)
+        pvrtc(d, mut soft, w, h, s.block is .Pvrtc2)
+        p.fill(soft, [], Rows { op: .Bytes, w, h, st: w.to_u64() * 4, a: [0, 1, 2, 3] }, want)
+        return
+    }
+    // Every decoder first writes a strip of whole blocks, the row kernels then crop and convert it.
+    let grey: [u32; 4] = [0, 0, 0, ABSENT]
+    let (cell, rows) = match s.block {
+        .Bc4 | .EacR => (1u32, Rows { op: .Bytes, step: 1, a: grey, ..no_rows() })
+        .Bc4s | .EacRs => (1u32, numbers("", .S8, 1, false).rows)
+        .Bc5 | .EacRg => (2u32, numbers("", .U8, 2, false).rows)
+        .Bc5s | .EacRgs => (2u32, numbers("", .S8, 2, false).rows)
+        .Bc6u | .Bc6s => (12u32, numbers("", .F32, 3, false).rows)
+        _ => (4u32, Rows { op: .Bytes, step: 4, a: [0, 1, 2, 3], ..no_rows() })
+    }
+    let job = Strips { s: addr(d), sn: d.len(), pitch, size: s.block_bytes(), block: s.block, across: (w.to_u64() + 3) / 4, cell: cell.to_u64(), dst: p.buf, row: p.stride, w, h, rows }
+    let lines = s.lines(h)
+    let bands = if lines * p.stride < 65536 { 1u64 } else { least(lines, want.threads * 4) }
+    let step = (lines + bands - 1) / bands
+    std.tasks.for_n_unordered(bands, if want.threads == 0 { 1 } else { want.threads }) { i => job.run(i * step, least((i + 1) * step, lines)) }
+}
+
+@derive(Copy)
+struct Strips { s: u64, sn: u64, pitch: u64, size: u64, block: Block, across: u64, cell: u64, dst: u64, row: u64, w: u32, h: u32, rows: Rows }
+
+fn Strips.run(j: Strips, from: u64, to: u64) needs { kova.sys.Win, Bc, Px } {
+    let line = j.across * 4 * j.cell
+    let strip = kova.sys.zeros(line * 4)
+    defer kova.sys.hold(strip)
+    let at = addr(strip)
+    let pitch = line.to_i32()
+    for y in from..to {
+        let start = y * j.pitch
+        if start >= j.sn { return }
+        let have = (j.sn - start) / j.size
+        if have < j.across { let _ = kova.sys.Win.fill(at, 0, line * 4) }
+        let n = least(have, j.across)
+        if j.block is .Etc1 | .Etc2 | .Etc2a1 | .Etc2a8 | .EacR | .EacRs | .EacRg | .EacRgs {
+            Px.etc(j.s + start, n * j.size, at, line * 4, etc_mode(j.block), line)
+        } else {
+            for x in 0..n {
+                let s = j.s + start + x * j.size
+                let d = at + x * 4 * j.cell
+                match j.block {
+                    .Bc1 => Bc.bc1(s, d, pitch)
+                    .Bc2 => Bc.bc2(s, d, pitch)
+                    .Bc3 => Bc.bc3(s, d, pitch)
+                    .Bc4 => Bc.bc4(s, d, pitch, 0)
+                    .Bc4s => Bc.bc4(s, d, pitch, 1)
+                    .Bc5 => Bc.bc5(s, d, pitch, 0)
+                    .Bc5s => Bc.bc5(s, d, pitch, 1)
+                    .Bc6u => Bc.bc6(s, d, pitch / 4, 0)
+                    .Bc6s => Bc.bc6(s, d, pitch / 4, 1)
+                    _ => Bc.bc7(s, d, pitch)
+                }
+            }
+        }
+        let n = least(4, j.h.to_u64() - y * 4)
+        Px.rows(at, line * 4, j.dst + y * 4 * j.row, n * j.row, 0, 0, Rows { w: j.w, h: 4, st: line, ..j.rows }, 0, n.to_u32())
+    }
+}
+fn etc_mode(b: Block) -> u32 { match b { .Etc1 => 0, .Etc2 => 1, .Etc2a1 => 2, .Etc2a8 => 3, .EacR => 4, .EacRs => 5, .EacRg => 6, _ => 7 } }
+
+/// The layouts Direct3D 10 and later number. None for the ones that hold no picture.
+pub fn dxgi_surface(f: u32) -> Option<Surface> {
+    let x = ABSENT
+    .Some(match f {
+        1 | 2 => numbers("R32G32B32A32_FLOAT", .F32, 4, false)
+        3 => numbers("R32G32B32A32_UINT", .U32, 4, true)
+        4 => numbers("R32G32B32A32_SINT", .S32, 4, true)
+        5 | 6 => numbers("R32G32B32_FLOAT", .F32, 3, false)
+        7 => numbers("R32G32B32_UINT", .U32, 3, true)
+        8 => numbers("R32G32B32_SINT", .S32, 3, true)
+        9 | 10 => numbers("R16G16B16A16_FLOAT", .F16, 4, false)
+        11 => numbers("R16G16B16A16_UNORM", .U16, 4, false)
+        12 => numbers("R16G16B16A16_UINT", .U16, 4, true)
+        13 => numbers("R16G16B16A16_SNORM", .S16, 4, false)
+        14 => numbers("R16G16B16A16_SINT", .S16, 4, true)
+        15 | 16 => numbers("R32G32_FLOAT", .F32, 2, false)
+        17 => numbers("R32G32_UINT", .U32, 2, true)
+        18 => numbers("R32G32_SINT", .S32, 2, true)
+        19 | 20 | 21 => Surface { bits: 64, rows: Rows { step: 8, ..numbers("", .F32, 1, false).rows }, ..numbers("D32_FLOAT_S8X24_UINT", .F32, 1, false) }
+        23 | 24 => masks("R10G10B10A2_UNORM", 32, [0x3FF, 0xFFC00, 0x3FF0_0000, 0xC000_0000])
+        25 => Surface { integer: true, ..masks("R10G10B10A2_UINT", 32, [0x3FF, 0xFFC00, 0x3FF0_0000, 0xC000_0000]) }
+        26 => Surface { name: "R11G11B10_FLOAT", bits: 32, rows: Rows { op: .Float11, ..no_rows() } }
+        27 | 28 => bytes_of("R8G8B8A8_UNORM", 4, [0, 1, 2, 3])
+        29 => bytes_of("R8G8B8A8_UNORM_SRGB", 4, [0, 1, 2, 3])
+        30 => numbers("R8G8B8A8_UINT", .U8, 4, true)
+        31 => numbers("R8G8B8A8_SNORM", .S8, 4, false)
+        32 => numbers("R8G8B8A8_SINT", .S8, 4, true)
+        33 | 34 => numbers("R16G16_FLOAT", .F16, 2, false)
+        35 => numbers("R16G16_UNORM", .U16, 2, false)
+        36 => numbers("R16G16_UINT", .U16, 2, true)
+        37 => numbers("R16G16_SNORM", .S16, 2, false)
+        38 => numbers("R16G16_SINT", .S16, 2, true)
+        40 => numbers("D32_FLOAT", .F32, 1, false)
+        39 | 41 => numbers("R32_FLOAT", .F32, 1, false)
+        42 => numbers("R32_UINT", .U32, 1, true)
+        43 => numbers("R32_SINT", .S32, 1, true)
+        44 | 45 | 46 => masks("D24_UNORM_S8_UINT", 32, [0xFF_FFFF, 0xFF_FFFF, 0xFF_FFFF, 0])
+        48 | 49 => numbers("R8G8_UNORM", .U8, 2, false)
+        50 => numbers("R8G8_UINT", .U8, 2, true)
+        51 => numbers("R8G8_SNORM", .S8, 2, false)
+        52 => numbers("R8G8_SINT", .S8, 2, true)
+        53 | 54 => numbers("R16_FLOAT", .F16, 1, false)
+        55 => numbers("D16_UNORM", .U16, 1, false)
+        56 => numbers("R16_UNORM", .U16, 1, false)
+        57 => numbers("R16_UINT", .U16, 1, true)
+        58 => numbers("R16_SNORM", .S16, 1, false)
+        59 => numbers("R16_SINT", .S16, 1, true)
+        60 | 61 => bytes_of("R8_UNORM", 1, [0, 0, 0, x])
+        62 => numbers("R8_UINT", .U8, 1, true)
+        63 => numbers("R8_SNORM", .S8, 1, false)
+        64 => numbers("R8_SINT", .S8, 1, true)
+        65 => masks("A8_UNORM", 8, [0, 0, 0, 0xFF])
+        66 => Surface { name: "R1_UNORM", bits: 1, rows: Rows { op: .Index, bits: 1, ..no_rows() } }
+        67 => Surface { name: "R9G9B9E5_SHAREDEXP", bits: 32, rows: Rows { op: .Shared9, ..no_rows() } }
+        68 => Surface { name: "R8G8_B8G8_UNORM", bits: 16, rows: Rows { op: .Rgbg, a: [1, 0, 3, 2], ..no_rows() } }
+        69 => Surface { name: "G8R8_G8B8_UNORM", bits: 16, rows: Rows { op: .Rgbg, a: [0, 1, 2, 3], ..no_rows() } }
+        70 | 71 => blocks("BC1_UNORM", .Bc1)
+        72 => blocks("BC1_UNORM_SRGB", .Bc1)
+        73 | 74 => blocks("BC2_UNORM", .Bc2)
+        75 => blocks("BC2_UNORM_SRGB", .Bc2)
+        76 | 77 => blocks("BC3_UNORM", .Bc3)
+        78 => blocks("BC3_UNORM_SRGB", .Bc3)
+        79 | 80 => blocks("BC4_UNORM", .Bc4)
+        81 => blocks("BC4_SNORM", .Bc4s)
+        82 | 83 => blocks("BC5_UNORM", .Bc5)
+        84 => blocks("BC5_SNORM", .Bc5s)
+        85 => masks("B5G6R5_UNORM", 16, [0xF800, 0x7E0, 0x1F, 0])
+        86 => masks("B5G5R5A1_UNORM", 16, [0x7C00, 0x3E0, 0x1F, 0x8000])
+        87 | 90 => bytes_of("B8G8R8A8_UNORM", 4, [2, 1, 0, 3])
+        88 | 92 => bytes_of("B8G8R8X8_UNORM", 4, [2, 1, 0, x])
+        91 => bytes_of("B8G8R8A8_UNORM_SRGB", 4, [2, 1, 0, 3])
+        93 => bytes_of("B8G8R8X8_UNORM_SRGB", 4, [2, 1, 0, x])
+        95 | 94 => blocks("BC6H_UF16", .Bc6u)
+        96 => blocks("BC6H_SF16", .Bc6s)
+        97 | 98 => blocks("BC7_UNORM", .Bc7)
+        99 => blocks("BC7_UNORM_SRGB", .Bc7)
+        107 => Surface { name: "YUY2", bits: 16, rows: Rows { op: .Yuv422, a: [0, 1, 2, 3], ..no_rows() } }
+        115 => masks("B4G4R4A4_UNORM", 16, [0xF00, 0xF0, 0xF, 0xF000])
+        191 => masks("A4B4G4R4_UNORM", 16, [0xF000, 0xF00, 0xF0, 0xF])
+        _ => return .None
+    })
+}

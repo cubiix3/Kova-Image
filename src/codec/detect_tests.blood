@@ -1,0 +1,33 @@
+namespace kova.codec
+
+fn padded(s: [u8]) -> Vec<u8> {
+    let v = copy_of(s)
+    while v.len() < 256 { v.push(0) }
+    v
+}
+
+test "content decides the format, the name only where it has to" {
+    assert detect(padded(b"\x89PNG\r\n\x1a\n"), "a.jpg") is .Png
+    assert detect(padded(b"\xFF\xD8\xFF\xE0"), "a.png") is .Jpeg
+    assert detect(padded(b"\0\0\0\x18ftypavif"), "a.heic") is .Avif
+    assert detect(padded(b"\0\0\0\x18ftypheic"), "a") is .Heif
+    assert detect(padded(b"\0\0\0\x18ftypmp42"), "a.mp4") is .Video
+    assert detect(padded(b"RIFF\0\0\0\0WEBP"), "a") is .Webp
+    assert detect(padded(b"\xFF\x0A"), "a") is .Jxl
+    assert detect(padded(b"II*\0\x08\0\0\0"), "a.tif") is .Tiff
+    assert detect(padded(b"II*\0\x08\0\0\0"), "a.nef") is .Raw
+    assert detect(padded(b"P6\n1 1\n255\n"), "a") is .Pnm
+    assert detect(padded(b"hello, this is text"), "a.png") is .Unknown
+    assert detect(b"", "a.png") is .Unknown
+}
+test "short and random starts never trap" {
+    let seed: u32 = 1
+    for n in 0..3000u64 {
+        let v: Vec<u8> = []
+        for _ in 0..n % 300 {
+            seed = (seed * 75 + 74) % 65537
+            v.push(if seed % 3 == 0 { 0 } else { seed.to_u8() })
+        }
+        let _ = detect(v, if n % 2 == 0 { "a.tga" } else { "a" })
+    }
+}

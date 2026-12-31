@@ -1,0 +1,71 @@
+namespace kova.ui
+
+/// One line of editable text in UTF-16 units.
+pub struct Field { t: Vec<u16> = [], at: u64 = 0, mark: u64 = 0, x: f32 = 0.0 }
+
+pub fn Field.of(s: str, from: u64, to: u64) -> Field { Field { t: std.utf16.utf8_to_utf16(s), at: to, mark: from } }
+pub fn Field.text(f: Field) -> str { std.utf16.utf16_to_utf8_lossy(f.t) }
+pub fn Field.span(f: Field) -> (u64, u64) { if f.at < f.mark { (f.at, f.mark) } else { (f.mark, f.at) } }
+pub fn Field.selected(f: Field) -> str {
+    let (x, y) = f.span()
+    std.utf16.utf16_to_utf8_lossy(f.t[x..y])
+}
+/// Replaces the selection.
+pub fn Field.insert(mut f: Field, s: [u16]) {
+    let (x, y) = f.span()
+    let n: Vec<u16> = []
+    for c in f.t[0..x] { n.push(c) }
+    for c in s { n.push(c) }
+    for c in f.t[y..] { n.push(c) }
+    f.t = move n
+    f.at = x + s.len()
+    f.mark = f.at
+}
+fn Field.before(f: Field, i: u64, word: bool) -> u64 {
+    let j = i
+    while j > 0 {
+        j -= 1
+        let low = f.t[j] >= 0xDC00 && f.t[j] < 0xE000
+        if low || (word && j > 0 && (f.t[j - 1] != 32) && f.t[j - 1] != 46 && f.t[j - 1] != 95) { continue }
+        break
+    }
+    j
+}
+fn Field.after(f: Field, i: u64, word: bool) -> u64 {
+    let j = i
+    while j < f.t.len() {
+        j += 1
+        let low = j < f.t.len() && f.t[j] >= 0xDC00 && f.t[j] < 0xE000
+        if low || (word && j < f.t.len() && f.t[j] != 32 && f.t[j] != 46 && f.t[j] != 95) { continue }
+        break
+    }
+    j
+}
+/// Editing keys. Returns whether the key was used.
+pub fn Field.key(mut f: Field, k: u32, ctrl: bool, shift: bool) -> bool {
+    let to: u64 = 0
+    if k == 0x25 { to = f.before(f.at, ctrl) } else if k == 0x27 { to = f.after(f.at, ctrl) } else if k == 0x24 { to = 0 } else if k == 0x23 { to = f.t.len() } else if k == 8 || k == 0x2E {
+        if f.at == f.mark { f.mark = if k == 8 { f.before(f.at, ctrl) } else { f.after(f.at, ctrl) } }
+        f.insert([])
+        return true
+    } else if ctrl && k == 65 {
+        f.mark = 0
+        f.at = f.t.len()
+        return true
+    } else { return false }
+    f.at = to
+    if !shift { f.mark = to }
+    true
+}
+
+test "text field edits whole characters and selections" {
+    let f = Field.of("a😀b.png", 0, 3)
+    let _ = f.key(8, false, false)
+    assert f.text() == "b.png"
+    f.insert(std.utf16.utf8_to_utf16("x😀"))
+    assert f.text() == "x😀b.png"
+    let _ = f.key(8, false, false)
+    assert f.text() == "xb.png"
+    let _ = f.key(0x23, false, true)
+    assert f.selected() == "b.png"
+}

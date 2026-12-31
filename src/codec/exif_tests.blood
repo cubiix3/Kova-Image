@@ -1,0 +1,91 @@
+namespace kova.codec
+
+/// Builds a TIFF block; long values go behind the directories.
+struct TagBlock { d: Vec<u8>, big: bool }
+fn TagBlock.put(mut b: TagBlock, v: u64, n: u64) {
+    for i in 0..n { b.d.push((v >> ((if b.big { n - 1 - i } else { i }) * 8)).to_u8()) }
+}
+fn TagBlock.set(mut b: TagBlock, at: u64, v: u64) {
+    for i in 0..4u64 { b.d[at + i] = (v >> ((if b.big { 3 - i } else { i }) * 8)).to_u8() }
+}
+/// One entry whose value is text, or numbers of `kind`.
+fn TagBlock.words(mut b: TagBlock, tag: u64, s: str) {
+    let v = std.bytes.of_str("$s\0")
+    b.put(tag, 2)
+    b.put(2, 2)
+    b.put(v.len(), 4)
+    if v.len() > 4 { b.put(400 + tag % 97 * 16, 4) } else { for i in 0..4u64 { b.d.push(if i < v.len() { v[i] } else { 0 }) } }
+}
+fn TagBlock.number(mut b: TagBlock, tag: u64, kind: u64, n: u64, v: u64) {
+    b.put(tag, 2)
+    b.put(kind, 2)
+    b.put(n, 4)
+    b.put(v, if kind == 3 { 2 } else { 4 })
+    if kind == 3 { b.put(0, 2) }
+}
+fn TagBlock.far(mut b: TagBlock, at: u64, v: [u64]) {
+    while b.d.len() < at { b.d.push(0) }
+    let i = at
+    for x in v {
+        if b.d.len() < i + 4 { b.put(0, 4) }
+        b.set(i, x)
+        i += 4
+    }
+}
+fn camera(big: bool) -> Vec<u8> {
+    let b = TagBlock { d: [], big }
+    b.d.push_bytes(if big { b"MM" } else { b"II" })
+    b.put(42, 2)
+    b.put(8, 4)
+    b.put(4, 2)
+    b.words(271, "ACM")
+    b.number(274, 3, 1, 6)
+    b.number(0x8769, 4, 1, 100)
+    b.number(0x8825, 4, 1, 200)
+    b.put(0, 4)
+    b.far(100, [])
+    b.put(4, 2)
+    b.number(33434, 5, 1, 600)
+    b.number(33437, 5, 1, 608)
+    b.number(34855, 3, 1, 400)
+    b.number(37386, 5, 1, 616)
+    b.put(0, 4)
+    b.far(200, [])
+    b.put(4, 2)
+    b.words(1, "N")
+    b.number(2, 5, 3, 624)
+    b.words(3, "W")
+    b.number(4, 5, 3, 624)
+    b.put(0, 4)
+    b.far(600, [1, 250, 28, 10, 50, 1, 48, 1, 30, 1, 0, 1])
+    b.d
+}
+fn shown(x: Exif, k: str) -> str {
+    for i in x.items { if i.0.eq(k) { return i.1.clone() } }
+    "-"
+}
+
+test "camera data reads the same in both byte orders" {
+    for big in [false, true] {
+        let x = exif(camera(big))
+        assert x.orient == 6
+        assert shown(x, "Modell").eq("ACM")
+        assert shown(x, "Belichtung").contains("1/250")
+        assert shown(x, "Blende").eq("ƒ/2.8")
+        assert shown(x, "ISO").eq("400")
+        assert shown(x, "Brennweite").eq("50 mm")
+        assert shown(x, "GPS-Position").eq("48,5° N, 48,5° W")
+    }
+}
+test "damaged camera data never traps" {
+    let d = camera(false)
+    for i in 0..d.len() {
+        let _ = exif(d[0..i])
+        for v in [0u8, 1, 0x7F, 0x80, 0xFF] {
+            let c = d.clone()
+            c[i] = v
+            let _ = exif(c)
+            let _ = exif_of_tiff(c)
+        }
+    }
+}

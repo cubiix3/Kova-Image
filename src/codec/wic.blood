@@ -1,0 +1,102 @@
+namespace kova.codec
+
+pub extern service Wic {
+    @indirect fn from_stream(fp: u64, this: u64, stream: u64, vendor: u64, opts: u32, mut out: u64) -> i32
+    @indirect fn init_memory(fp: u64, this: u64, d: u64, n: u32) -> i32
+    @indirect fn size(fp: u64, this: u64, mut w: u32, mut h: u32) -> i32
+    @indirect fn pixels(fp: u64, this: u64, rect: u64, stride: u32, n: u32, out: u64) -> i32
+    @indirect fn convert(fp: u64, this: u64, src: u64, @ptr fmt: [u8], dither: u32, palette: u64, alpha: f64, kind: u32) -> i32
+    @indirect fn contexts(fp: u64, this: u64, n: u32, @ptr all: [u64], mut got: u32) -> i32
+    @indirect fn profile(fp: u64, this: u64, n: u32, @ptr mut out: [u8], mut got: u32) -> i32
+    @indirect fn info_name(fp: u64, this: u64, n: u32, @ptr mut out: [u16], mut got: u32) -> i32
+}
+
+/// The codecs Windows itself has: the only reader for JPEG XR and the last resort for everything else.
+pub fn wic(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Wic } fails { DecodeError } {
+    p.decoder = "Windows (WIC)"
+    if d.len() > 0xFFFF_FFFF { fail DecodeError { kind: .Limit, what: "Die Datei ist für Windows-Codecs zu groß" } }
+    let _ = kova.sys.Win.co_init(0, 0)
+    let f: u64 = 0
+    if kova.sys.Win.co_create(kova.sys.guid("cacaf262-9370-4615-a13b-9f5539da4c0a"), 0, 1, kova.sys.guid("ec5ec8a9-c395-4314-9c77-54d7a935ff70"), mut f) < 0 || f == 0 {
+        fail DecodeError { kind: .Decoder, what: "Die Windows-Bildcodecs lassen sich nicht starten" }
+    }
+    defer kova.sys.release(mut f)
+    let stream: u64 = 0
+    let dec: u64 = 0
+    let frame: u64 = 0
+    let conv: u64 = 0
+    defer kova.sys.release(mut stream)
+    defer kova.sys.release(mut dec)
+    defer kova.sys.release(mut frame)
+    defer kova.sys.release(mut conv)
+    let rc = kova.sys.Com.get(kova.sys.slot(f, 14), f, mut stream)
+    if rc >= 0 { rc = Wic.init_memory(kova.sys.slot(stream, 16), stream, addr(d), d.len().to_u32()) }
+    if rc >= 0 { rc = Wic.from_stream(kova.sys.slot(f, 4), f, stream, 0, 0, mut dec) }
+    if rc < 0 {
+        // WINCODEC_ERR_COMPONENTNOTFOUND and WINCODEC_ERR_UNKNOWNIMAGEFORMAT
+        if rc.to_u32() == 0x88982F50 || rc.to_u32() == 0x88982F07 { fail DecodeError { kind: .Unknown, what: "Windows hat für diese Datei keinen Codec" } }
+        fail bad("Windows kann die Datei nicht lesen (${wic_code(rc)})")
+    }
+    let n: u32 = 1
+    let _ = kova.sys.Com.get_u32(kova.sys.slot(dec, 12), dec, mut n)
+    p.pages = max32(n, 1)
+    rc = kova.sys.Com.get_at(kova.sys.slot(dec, 13), dec, min32(want.page, p.pages - 1), mut frame)
+    if rc < 0 { fail bad("Windows kann das Bild nicht lesen (${wic_code(rc)})") }
+    let w: u32 = 0
+    let h: u32 = 0
+    let _ = Wic.size(kova.sys.slot(frame, 3), frame, mut w, mut h)
+    let fmt = kova.sys.zeros(16)
+    let _ = kova.sys.Com.get_buf(kova.sys.slot(frame, 4), frame, mut fmt)
+    // The last byte numbers the built in pixel formats.
+    let id = if le32(fmt, 0) == 0x6FDD_C324 { fmt[15].to_u32() } else { 0 }
+    let float = match id { 0x11 | 0x12 | 0x13 | 0x19 | 0x1A | 0x1B | 0x1D | 0x1E | 0x3A | 0x3B | 0x3D | 0x3E | 0x3F | 0x40 | 0x41 | 0x42 => true, _ => false }
+    let deep = match id { 0x0B | 0x14 | 0x15 | 0x16 | 0x17 => true, _ => false }
+    // 32bppBGRA, 64bppRGBA, 128bppRGBAFloat
+    let goal = kova.sys.guid(if float { "6fddc324-4e03-4bfe-b185-3d77768dc919" } else if deep { "6fddc324-4e03-4bfe-b185-3d77768dc916" } else { "6fddc324-4e03-4bfe-b185-3d77768dc90f" })
+    rc = kova.sys.Com.get(kova.sys.slot(f, 10), f, mut conv)
+    if rc >= 0 { rc = Wic.convert(kova.sys.slot(conv, 8), conv, frame, goal, 0, 0, 0.0, 0) }
+    if rc < 0 { fail variant("Windows kann das Pixelformat nicht umwandeln (${wic_code(rc)})") }
+    p.icc = wic_profile(f, frame)
+    p.depth = if float { 32 } else if deep { 16 } else { 8 }
+    p.variant = if float { "Gleitkomma" } else { "${p.depth} Bit" }
+    p.may_alpha = true
+    let at = p.alloc(w, h, if float { .LinearF32 } else if deep { .Rgba16 } else { .Bgra8 }, want)?
+    // CopyPixels counts bytes in 32 bits, so tall pictures arrive in parts.
+    let rows = least(h.to_u64(), most(0x7000_0000 / p.stride, 1)).to_u32()
+    let y: u32 = 0
+    while y < h {
+        let k = min32(rows, h - y)
+        let rect: Vec<u32> = [0, y, w, k]
+        rc = Wic.pixels(kova.sys.slot(conv, 7), conv, kova.sys.Win.addr32(rect, 0, 0), p.stride.to_u32(), (p.stride * k.to_u64()).to_u32(), at + y.to_u64() * p.stride)
+        kova.sys.hold(rect)
+        if rc < 0 {
+            if y == 0 && rc.to_u32() != 0x88982F60 && rc.to_u32() != 0x88982F72 { fail bad("Windows kann die Bilddaten nicht lesen (${wic_code(rc)})") }
+            p.note("Die Datei ist beschädigt oder unvollständig")
+            break
+        }
+        y += k
+    }
+    kova.sys.hold(d)
+}
+fn wic_code(rc: i32) -> str {
+    let hex = std.bytes.of_str("0123456789ABCDEF")
+    let v: Vec<u8> = []
+    for i in 0..8u32 { v.push(hex[((rc.to_u32() >> (28 - i * 4)) & 15).to_u64()]) }
+    "0x${std.text.from_utf8_lossy(v)}"
+}
+fn wic_profile(f: u64, frame: u64) -> Vec<u8> needs { kova.sys.Raw, Wic } {
+    let c: u64 = 0
+    if kova.sys.Com.get(kova.sys.slot(f, 15), f, mut c) < 0 { return [] }
+    defer kova.sys.release(mut c)
+    let got: u32 = 0
+    if Wic.contexts(kova.sys.slot(frame, 9), frame, 1, [c], mut got) < 0 || got == 0 { return [] }
+    let kind: u32 = 0
+    if kova.sys.Com.get_u32(kova.sys.slot(c, 6), c, mut kind) < 0 || kind != 1 { return [] }
+    let none: Vec<u8> = []
+    let n: u32 = 0
+    let _ = Wic.profile(kova.sys.slot(c, 7), c, 0, mut none, mut n)
+    if n == 0 || n > 16_777_216 { return [] }
+    let v = kova.sys.zeros(n.to_u64())
+    if Wic.profile(kova.sys.slot(c, 7), c, n, mut v, mut got) < 0 { return [] }
+    v
+}

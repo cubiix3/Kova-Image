@@ -1,0 +1,330 @@
+namespace kova.shell
+
+// File operations of the shell. They need a thread with `OleInitialize`; `owner` is the window dialogs belong to.
+
+const FILE_OPERATION: str = "3ad05575-8857-4850-9277-11b85bdb8e09"
+const I_FILE_OPERATION: str = "947aab5f-0a5c-4c13-b4d6-4bf7836fc9f8"
+const OPEN_DIALOG: str = "dc1c5a9c-e88a-4dde-a5a1-60f82a20aef7"
+const I_OPEN_DIALOG: str = "d57c7288-d4ad-4768-be02-9d969532d960"
+const WALLPAPER: str = "c2cf3110-460e-4fc1-b9d0-8a1c0c9cc4bd"
+const I_WALLPAPER: str = "b92b56a9-8b55-4e14-9a89-0199bbb6f93b"
+const SHELL_ITEM: str = "43826d1e-e718-42ee-bc55-a1e261c37bfe"
+const CANCELLED: i32 = - 2_147_023_673
+// Answers of the shell's copy engine: file in use, access denied.
+const COPY_SHARING: i32 = - 2_144_927_705
+const COPY_DENIED: i32 = - 2_144_927_711
+const E_ABORT: i32 = - 2_147_467_260
+
+shareable extern service Shell {
+    fn open_with(owner: u64, @ptr info: [u64]) -> i32 = "SHOpenWithDialog"
+    @indirect fn move_item(fp: u64, this: u64, item: u64, sink: u64) -> i32
+    @indirect fn name(fp: u64, this: u64, kind: u32, mut out: u64) -> i32
+    @indirect fn types(fp: u64, this: u64, n: u32, @ptr list: [u64]) -> i32
+    @indirect fn picture(fp: u64, this: u64, monitor: u64, @ptr path: [u16]) -> i32
+}
+extern service Sink {
+    @c_symbol("ks_query") fn query() -> std.ffi.CFn<u64>
+    @c_symbol("ks_one") fn one() -> std.ffi.CFn<u64>
+    @c_symbol("ks_ok") fn ok() -> std.ffi.CFn<u64>
+    @c_symbol("ks_before") fn before() -> std.ffi.CFn<u64>
+    @c_symbol("ks_after") fn after() -> std.ffi.CFn<u64>
+}
+shareable extern service Address { fn of(@ptr v: [u64], src: u64, n: u64) -> u64 = "memcpy" }
+/// Encoder half of libspng.
+shareable extern service PngOut {
+    fn new(flags: i32) -> u64 = "spng_ctx_new"
+    fn free(c: u64) = "spng_ctx_free"
+    fn option(c: u64, o: i32, v: i32) -> i32 = "spng_set_option"
+    fn head(c: u64, h: kova.codec.SpngHead) -> i32 = "spng_set_ihdr"
+    fn encode(c: u64, px: u64, n: u64, fmt: i32, flags: i32) -> i32 = "spng_encode_image"
+    fn result(c: u64, mut n: u64, mut e: i32) -> u64 = "spng_get_png_buffer"
+    fn release(p: u64) = "free"
+}
+/// All a caller must provide for this file.
+pub layer Ops = { Shell, Sink, PngOut, Address }
+
+fn windows_text(e: u32) -> str {
+    match e {
+        2 | 3 => "Die Datei ist nicht mehr da"
+        5 | 19 => "Windows verweigert den Zugriff"
+        32 | 33 => "Die Datei wird gerade von einem anderen Programm benutzt"
+        80 | 183 => "Eine Datei mit diesem Namen gibt es schon"
+        112 => "Auf dem Laufwerk ist kein Platz mehr"
+        123 | 161 => "Der Name enthält unerlaubte Zeichen"
+        206 => "Der Name oder Pfad ist zu lang"
+        53 | 64 | 67 | 1231 => "Der Netzwerkpfad ist nicht erreichbar"
+        _ => "Windows meldet Fehler $e"
+    }
+}
+fn check(e: i32, what: str) fails { ShellError } {
+    if e >= 0 { return }
+    let u = e.to_i64() + 4_294_967_296
+    let code = if u / 65536 == 0x8007 { (u % 65536).to_u32() } else { 0u32 }
+    fail ShellError { what: if code != 0 { "$what: ${windows_text(code)}" } else { "$what (Windows-Fehler ${std.text.fmt_hex_u64_upper(u.to_u64(), 8)})" } }
+}
+/// The shell wants plain backslashes and no `\\?\`.
+fn shell_path(p: str) -> str { p.replace("/", "\\").replace("\\\\?\\UNC\\", "\\\\").replace("\\\\?\\", "") }
+fn item_of(path: str) -> u64 needs { kova.sys.Raw } fails { ShellError } {
+    let i: u64 = 0
+    check(kova.sys.Win.shell_item(kova.sys.wide(shell_path(path)), 0, kova.sys.guid(SHELL_ITEM), mut i), "Die Datei lässt sich nicht ansprechen")?
+    i
+}
+fn item_path(item: u64) -> str needs { kova.sys.Raw, Shell } {
+    let at: u64 = 0
+    if item == 0 || Shell.name(kova.sys.slot(item, 5), item, 0x8005_8000, mut at) < 0 { return "" }
+    let n: u64 = 0
+    while n < 32767 && kova.sys.rd16(at, n * 2) != 0 { n += 1 }
+    let s = kova.sys.from_wide(kova.sys.units_at(at, n))
+    kova.sys.Win.co_free(at)
+    s
+}
+
+// Progress sink of a deletion: 0 method table, 8 result i32, 12 finished u32, 16 new path.
+const SINK: u64 = 16 + 65536
+@c_fn("ks_query")
+fn sink_query(this: u64, _iid: u64, out: u64) -> i32 {
+    // Only asked for interfaces that share this method table.
+    provide { std.Unsafe } { kova.sys.wr64(out, 0, this) }
+    0
+}
+@c_fn("ks_one")
+fn sink_one(_this: u64) -> u32 { 1 }
+@c_fn("ks_ok")
+fn sink_ok(_this: u64) -> i32 { 0 }
+@c_fn("ks_before")
+fn sink_before(_this: u64, flags: u32, _item: u64) -> i32 {
+    // Without this bit Windows would delete for good.
+    if flags & 0x80 != 0 { 0 } else { E_ABORT }
+}
+@c_fn("ks_after")
+fn sink_after(this: u64, _flags: u32, _item: u64, e: i32, made: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, Shell } {
+        kova.sys.wr32(this, 8, (e.to_i64() & 0xFFFF_FFFF).to_u32())
+        kova.sys.wr32(this, 12, 1)
+        let p = kova.sys.wide(item_path(made))
+        for i in 0..p.len() { kova.sys.wr16(this, 16 + i * 2, p[i]) }
+        0
+    }
+}
+
+/// Moves a file to the recycle bin, never past it. Answers where it lies there, for `restore`, or "" if Windows does not say.
+pub fn recycle(owner: u64, path: str) -> str needs { kova.sys.Raw, Ops } fails { ShellError } {
+    let what = "Die Datei konnte nicht in den Papierkorb verschoben werden"
+    let a = kova.sys.Win.file_attributes(kova.sys.long_path(path))
+    if a == 0xFFFF_FFFF { fail ShellError { what: "$what: ${windows_text(kova.sys.Win.last_error())}" } }
+    if a & 16 != 0 { fail ShellError { what: "Ordner werden hier nicht gelöscht" } }
+    let item = item_of(path)?
+    defer kova.sys.release(mut item)
+    let op: u64 = 0
+    check(kova.sys.Win.co_create(kova.sys.guid(FILE_OPERATION), 0, 1, kova.sys.guid(I_FILE_OPERATION), mut op), what)?
+    let methods: Vec<u64> = [Sink.query().raw(), Sink.one().raw(), Sink.one().raw()]
+    for i in 3..19u64 { methods.push(if i == 11 { Sink.before().raw() } else if i == 12 { Sink.after().raw() } else { Sink.ok().raw() }) }
+    let sink = kova.sys.Win.valloc(0, SINK, 0x3000, 4)
+    if sink == 0 {
+        kova.sys.release(mut op)
+        fail ShellError { what: what.clone() }
+    }
+    kova.sys.wr64(sink, 0, Address.of(methods, 0, 0))
+    // Recycle, keep undo, warn before a real deletion, stop early, ask nothing, report errors to us.
+    let _ = kova.sys.Com.call_u32(kova.sys.slot(op, 5), op, 0x18_4454)
+    let _ = kova.sys.Com.call_u(kova.sys.slot(op, 9), op, owner)
+    let e = Shell.move_item(kova.sys.slot(op, 18), op, item, sink)
+    if e >= 0 { e = kova.sys.Com.call(kova.sys.slot(op, 21), op) }
+    let aborted: u32 = 0
+    let _ = kova.sys.Com.get_u32(kova.sys.slot(op, 22), op, mut aborted)
+    kova.sys.release(mut op)
+    let done = kova.sys.rd32(sink, 12) != 0 && kova.sys.rdi32(sink, 8) >= 0
+    let deleted = kova.sys.rdi32(sink, 8)
+    let to = kova.sys.from_wide(kova.sys.units_at(sink + 16, 32768))
+    let _ = kova.sys.Win.vfree(sink, 0, 0x8000)
+    hold(methods)
+    if done && aborted == 0 { return to }
+    fail ShellError { what: "$what: ${match if deleted < 0 { deleted } else { e } {
+        COPY_SHARING => windows_text(32)
+        COPY_DENIED => windows_text(5)
+        _ => "Windows hat für Netzlaufwerke und sehr lange Pfade keinen. Sie wurde nicht gelöscht."
+    }}" }
+}
+fn hold<T>(_v: T) {}
+
+/// Brings a file back from the recycle bin. Never replaces a file that took its place.
+pub fn restore(recycled: str, original: str) needs { kova.sys.Raw } fails { ShellError } {
+    if kova.sys.Win.move_file(kova.sys.long_path(recycled), kova.sys.long_path(original), 0) == 0 {
+        fail ShellError { what: "Die Datei konnte nicht wiederhergestellt werden: ${windows_text(kova.sys.Win.last_error())}" }
+    }
+    // The bin keeps the old path in a partner file, `$I...` next to `$R...`.
+    let cut = (recycled.rfind("\\") ?? 0) + 1
+    if recycled.lower().contains("\\$$recycle.bin\\") && recycled[cut..].starts_with("$$R") {
+        let _ = kova.sys.Win.delete_file(kova.sys.long_path("${recycled[..cut]}$$I${recycled[cut + 2..]}"))
+    }
+}
+/// Gives a file a new name in its folder and answers the new path.
+pub fn rename(path: str, name: str) -> str needs { kova.sys.Raw } fails { ShellError } {
+    let n = name.trim()
+    if n.len() == 0 { fail ShellError { what: "Der Name darf nicht leer sein" } }
+    for c in ["\\", "/", ":", "*", "?", "\"", "<", ">", "|"] {
+        if n.contains(c) { fail ShellError { what: "Der Name darf keines dieser Zeichen enthalten: \\ / : * ? \" < > |" } }
+    }
+    // Windows would silently drop them.
+    if n.ends_with(".") { fail ShellError { what: "Der Name darf nicht mit einem Punkt enden" } }
+    let p = shell_path(path)
+    let cut = (p.rfind("\\") ?? 0) + 1
+    let to = "${p[..cut]}$n"
+    if to != p && kova.sys.Win.move_file(kova.sys.long_path(p), kova.sys.long_path(to), 0) == 0 {
+        fail ShellError { what: "Umbenennen nicht möglich: ${windows_text(kova.sys.Win.last_error())}" }
+    }
+    to
+}
+/// Shows the file selected in an Explorer window.
+pub fn reveal(path: str) needs { kova.sys.Raw } fails { ShellError } {
+    let id: u64 = 0
+    check(kova.sys.Win.parse_name(kova.sys.wide(shell_path(path)), 0, mut id, 0, 0), "Der Explorer findet die Datei nicht")?
+    let e = kova.sys.Win.open_folder_select(id, 0, 0, 0)
+    kova.sys.Win.co_free(id)
+    check(e, "Der Explorer lässt sich nicht öffnen")?
+}
+pub fn open_with_dialog(owner: u64, path: str) needs { kova.sys.Raw, Ops } fails { ShellError } {
+    let p = kova.sys.wide(shell_path(path))
+    let e = Shell.open_with(owner, [kova.sys.Win.addr16(p, 0, 0), 0, 4])
+    hold(p)
+    if e != CANCELLED { check(e, "„Öffnen mit“ ist fehlgeschlagen")? }
+}
+/// Lets the user pick a file or, with `folder`, a folder. `.None` when cancelled.
+pub fn open_dialog(owner: u64, folder: bool) -> Option<str> needs { kova.sys.Raw, Ops } fails { ShellError } {
+    let what = "Der Dialog lässt sich nicht öffnen"
+    let d: u64 = 0
+    check(kova.sys.Win.co_create(kova.sys.guid(OPEN_DIALOG), 0, 1, kova.sys.guid(I_OPEN_DIALOG), mut d), what)?
+    defer kova.sys.release(mut d)
+    let known = ""
+    for list in [IMAGES, VIDEOS, AUDIOS] { for x in list.split(" ") { known = "$known${if known.len() > 0 { ";" } else { "" }}*.$x" } }
+    let texts = [kova.sys.wide("Bilder, Videos und Audio"), kova.sys.wide(known), kova.sys.wide("Alle Dateien"), kova.sys.wide("*.*")]
+    let list: Vec<u64> = []
+    for t in texts { list.push(kova.sys.Win.addr16(t, 0, 0)) }
+    // Existing file system items only, not added to the recent list.
+    let _ = kova.sys.Com.call_u32(kova.sys.slot(d, 9), d, if folder { 0x0200_1860 } else { 0x0200_1840 })
+    if !folder { let _ = Shell.types(kova.sys.slot(d, 4), d, 2, list) }
+    let _ = kova.sys.Com.wide(kova.sys.slot(d, 17), d, kova.sys.wide(if folder { "Ordner öffnen" } else { "Datei öffnen" }))
+    let e = kova.sys.Com.call_u(kova.sys.slot(d, 3), d, owner)
+    hold(texts)
+    if e == CANCELLED { return .None }
+    check(e, what)?
+    let item: u64 = 0
+    check(kova.sys.Com.get(kova.sys.slot(d, 20), d, mut item), what)?
+    let p = item_path(item)
+    kova.sys.release(mut item)
+    if p.len() > 0 { .Some(p) } else { .None }
+}
+
+/// A movable block with `head` and `n` bytes from `at`, as the clipboard wants it.
+fn block(head: [u8], at: u64, n: u64) -> u64 needs { kova.sys.Raw } {
+    let h = kova.sys.Win.global_alloc(2, head.len() + n)
+    if h == 0 { return 0 }
+    let p = kova.sys.Win.global_lock(h)
+    let _ = kova.sys.Win.write8(p, head, head.len())
+    if n > 0 { let _ = kova.sys.Win.memcpy(p + head.len(), at, n) }
+    let _ = kova.sys.Win.global_unlock(h)
+    h
+}
+/// Replaces the clipboard with the given formats. Empty blocks are left out.
+fn publish(owner: u64, items: [(u32, u64)]) needs { kova.sys.Raw } fails { ShellError } {
+    let tries: u32 = 0
+    let open = kova.sys.Win.open_clipboard(owner) != 0
+    // Clipboard managers hold it for a moment after every change.
+    while !open && tries < 10 {
+        kova.sys.Win.sleep(20)
+        open = kova.sys.Win.open_clipboard(owner) != 0
+        tries += 1
+    }
+    let placed: u32 = 0
+    if open { let _ = kova.sys.Win.empty_clipboard() }
+    for (f, h) in items {
+        if open && h != 0 && kova.sys.Win.set_clipboard(f, h) != 0 { placed += 1 } else if h != 0 { let _ = kova.sys.Win.global_free(h) }
+    }
+    if open { let _ = kova.sys.Win.close_clipboard() }
+    if !open { fail ShellError { what: "Die Zwischenablage wird gerade von einem anderen Programm benutzt" } }
+    if placed == 0 { fail ShellError { what: "Für die Zwischenablage ist nicht genug Speicher frei" } }
+}
+fn units_bytes(s: str) -> Vec<u8> {
+    let d: Vec<u8> = []
+    for c in kova.sys.wide(s) { d.push_u16_le(c) }
+    d
+}
+pub fn copy_text(owner: u64, s: str) needs { kova.sys.Raw } fails { ShellError } { publish(owner, [(13, block(units_bytes(s), 0, 0))])? }
+/// Text on the clipboard, "" when there is none.
+pub fn paste_text(owner: u64) -> str needs { kova.sys.Raw } {
+    if kova.sys.Win.open_clipboard(owner) == 0 { return "" }
+    let h = kova.sys.Win.clipboard_data(13)
+    let p = if h == 0 { 0u64 } else { kova.sys.Win.global_lock(h) }
+    let n = if p == 0 { 0u64 } else { kova.sys.Win.global_size(h) / 2 }
+    let s = kova.sys.from_wide(kova.sys.units_at(p, if n > 32768 { 32768u64 } else { n }))
+    if p != 0 { let _ = kova.sys.Win.global_unlock(h) }
+    let _ = kova.sys.Win.close_clipboard()
+    s
+}
+/// The file itself, to paste into a folder, a mail or a chat.
+pub fn copy_file(owner: u64, path: str) needs { kova.sys.Raw } fails { ShellError } {
+    let d: Vec<u8> = []
+    for v in [20u32, 0, 0, 0, 1] { d.push_u32_le(v) }
+    d.push_bytes(units_bytes(shell_path(path)))
+    d.push_u16_le(0)
+    publish(owner, [(15, block(d, 0, 0))])?
+}
+/// Straight BGRA pixels at `at` without gaps. Transparency survives in both formats.
+pub fn copy_image(owner: u64, w: u32, h: u32, at: u64) needs { kova.sys.Raw, Ops, kova.image.Kern } fails { ShellError } {
+    let n = w.to_u64() * h.to_u64() * 4
+    if n == 0 || n > 2_000_000_000 { fail ShellError { what: "Das Bild ist zu groß für die Zwischenablage" } }
+    let d: Vec<u8> = []
+    for v in [124u32, w, 0u32.wrapping_sub(h), 0x0020_0001, 3, n.to_u32(), 0, 0, 0, 0, 0x00FF_0000, 0xFF00, 0xFF, 0xFF00_0000, 0x7352_4742] { d.push_u32_le(v) }
+    d.push_bytes(kova.sys.zeros(64))
+    let png = png_of(w, h, at)
+    publish(owner, [(kova.sys.Win.register_format(kova.sys.wide("PNG")), if png.len() > 0 { block(png, 0, 0) } else { 0 }), (17, block(d, at, n))])?
+}
+/// A PNG of the pixels, weakly compressed for speed. Empty above 40 megapixels or on failure.
+fn png_of(w: u32, h: u32, at: u64) -> Vec<u8> needs { kova.sys.Raw, PngOut, kova.image.Kern } {
+    let n = w.to_u64() * h.to_u64()
+    if n > 40_000_000 { return [] }
+    let px = kova.sys.bytes_at(at, n * 4)
+    let from = kova.sys.Win.addr8(px, 0, 0)
+    kova.image.Kern.swap_rb(from, n)
+    let c = PngOut.new(2)
+    if c == 0 { return [] }
+    defer PngOut.free(c)
+    let _ = PngOut.option(c, 12, 1)
+    let _ = PngOut.option(c, 2, 1)
+    let _ = PngOut.option(c, 10, 16)
+    let _ = PngOut.head(c, kova.codec.SpngHead { w, h, depth: 8, color: 6, comp: 0, filter: 0, interlace: 0 })
+    let e = PngOut.encode(c, from, n * 4, 256, 2)
+    hold(px)
+    if e != 0 { return [] }
+    let size: u64 = 0
+    let r = PngOut.result(c, mut size, mut e)
+    let out = kova.sys.bytes_at(r, if r != 0 { size } else { 0 })
+    PngOut.release(r)
+    out
+}
+
+/// For formats Windows knows (JPEG, PNG, BMP, GIF, TIFF). Others go through `set_wallpaper_pixels`.
+pub fn set_wallpaper(path: str) needs { kova.sys.Raw, Ops } fails { ShellError } {
+    let what = "Das Hintergrundbild konnte nicht gesetzt werden"
+    let d: u64 = 0
+    check(kova.sys.Win.co_create(kova.sys.guid(WALLPAPER), 0, 4, kova.sys.guid(I_WALLPAPER), mut d), what)?
+    let e = Shell.picture(kova.sys.slot(d, 3), d, 0, kova.sys.wide(shell_path(path)))
+    kova.sys.release(mut d)
+    check(e, what)?
+}
+/// Saves the pixels as PNG in the program's data folder and uses that file.
+pub fn set_wallpaper_pixels(w: u32, h: u32, at: u64) needs { kova.sys.Raw, Ops, kova.image.Kern } fails { ShellError } {
+    let png = png_of(w, h, at)
+    let dir = kova.sys.units(32768)
+    let n = kova.sys.Win.env_var(kova.sys.wide("LOCALAPPDATA"), mut dir, 32768)
+    if png.len() == 0 || n == 0 { fail ShellError { what: "Das Hintergrundbild konnte nicht erzeugt werden" } }
+    let folder = "${kova.sys.from_wide(dir)}\\Kova Image"
+    let _ = kova.sys.Win.create_directory(kova.sys.wide(folder), 0)
+    let file = "$folder\\Hintergrund.png"
+    let f = kova.sys.Win.create_file(kova.sys.long_path(file), 0x4000_0000, 0, 0, 2, 0x80, 0)
+    let wrote: u32 = 0
+    let ok = f != 0xFFFF_FFFF_FFFF_FFFF && kova.sys.Win.write_file(f, png, png.len().to_u32(), mut wrote, 0) != 0
+    if f != 0xFFFF_FFFF_FFFF_FFFF { let _ = kova.sys.Win.close(f) }
+    if !ok { fail ShellError { what: "Das Hintergrundbild konnte nicht gespeichert werden" } }
+    set_wallpaper(file)?
+}

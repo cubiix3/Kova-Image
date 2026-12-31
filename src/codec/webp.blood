@@ -1,0 +1,118 @@
+namespace kova.codec
+
+pub extern service WebpLib {
+    fn features(d: u64, n: u64, @ptr mut out: [u8], abi: i32) -> i32 = "WebPGetFeaturesInternal"
+    fn config(c: u64, abi: i32) -> i32 = "WebPInitDecoderConfigInternal"
+    fn decode(d: u64, n: u64, c: u64) -> i32 = "WebPDecode"
+    fn partial(d: u64, n: u64, c: u64) -> u64 = "WebPIDecode"
+    fn update(i: u64, d: u64, n: u64) -> i32 = "WebPIUpdate"
+    fn drop_partial(i: u64) = "WebPIDelete"
+    fn anim_options(o: u64, abi: i32) -> i32 = "WebPAnimDecoderOptionsInitInternal"
+    fn anim(@ptr data: [u64], o: u64, abi: i32) -> u64 = "WebPAnimDecoderNewInternal"
+    fn anim_info(a: u64, @ptr mut out: [u8]) -> i32 = "WebPAnimDecoderGetInfo"
+    fn anim_next(a: u64, mut px: u64, mut ms: i32) -> i32 = "WebPAnimDecoderGetNext"
+    fn anim_more(a: u64) -> i32 = "WebPAnimDecoderHasMoreFrames"
+    fn anim_reset(a: u64) = "WebPAnimDecoderReset"
+    fn drop_anim(a: u64) = "WebPAnimDecoderDelete"
+}
+const WEBP_ABI: i32 = 528
+const WEBP_DEMUX_ABI: i32 = 263
+const WEBP_BGRA: u32 = 3
+
+/// Opens the animation player of libwebp. `data` is the {address, length} pair it keeps reading from.
+fn webp_player(data: [u64]) -> u64 needs { kova.sys.Raw, WebpLib } {
+    let o = kova.sys.zeros(64)
+    let oa = addr(o)
+    if WebpLib.anim_options(oa, WEBP_DEMUX_ABI) == 0 { return 0 }
+    kova.sys.wr32(oa, 0, WEBP_BGRA)
+    kova.sys.wr32(oa, 4, 1)
+    let a = WebpLib.anim(data, oa, WEBP_DEMUX_ABI)
+    kova.sys.hold(o)
+    a
+}
+
+/// Reads profile and EXIF and returns the number of animation frames.
+fn webp_chunks(d: [u8], mut p: Picture) -> u32 {
+    let frames: u32 = 0
+    let i: u64 = 12
+    while i + 8 <= d.len() {
+        let n = le32(d, i + 4).to_u64()
+        if tag(d, i, "ICCP") { p.icc = copy_of(clip(d, i + 8, n)) }
+        if tag(d, i, "EXIF") {
+            p.exif = copy_of(clip(d, i + 8, n))
+            p.orient = exif(p.exif).orient
+        }
+        if tag(d, i, "ANMF") { frames += 1 }
+        i += 8 + n + n % 2
+    }
+    frames
+}
+
+pub fn webp(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, WebpLib } fails { DecodeError } {
+    p.decoder = "libwebp"
+    p.format = "WebP"
+    let frames = webp_chunks(d, mut p)
+    let f = kova.sys.zeros(40)
+    let rc = WebpLib.features(addr(d), d.len(), mut f, WEBP_ABI)
+    if rc != 0 { fail bad("libwebp: ${webp_text(rc)}") }
+    p.src_w = le32(f, 0)
+    p.src_h = le32(f, 4)
+    p.may_alpha = le32(f, 8) != 0
+    p.space = "YCbCr"
+    if le32(f, 12) != 0 {
+        p.frames = max32(frames, 1)
+        p.variant = "Animation mit ${p.frames} Einzelbildern"
+        p.may_alpha = true
+        if pyramid_bytes(p.src_w, p.src_h) > want.budget { fail DecodeError { kind: .Limit, what: "Das Bild mit ${p.src_w} x ${p.src_h} Bildpunkten ist zu groß" } }
+        let data: Vec<u64> = [addr(d), d.len()]
+        let a = webp_player(data)
+        if a == 0 { fail bad("libwebp kann die Animation nicht öffnen") }
+        defer WebpLib.drop_anim(a)
+        let px: u64 = 0
+        let ms: i32 = 0
+        if WebpLib.anim_next(a, mut px, mut ms) == 0 || px == 0 { fail bad("libwebp kann das erste Einzelbild nicht lesen") }
+        let at = p.alloc(p.src_w, p.src_h, .Bgra8, want)?
+        let _ = kova.sys.Win.memcpy(at, px, p.stride * p.h.to_u64())
+        kova.sys.hold(data)
+        return
+    }
+    let lossless = le32(f, 16) == 2
+    p.variant = "${if lossless { "verlustfrei" } else { "verlustbehaftet" }}${if p.may_alpha { " mit Alpha" } else { "" }}"
+    if lossless { p.space = "RGB" }
+    let w = p.src_w
+    let h = p.src_h
+    let long = max32(w, h)
+    // WebPDecoderConfig: input at 0, output at 40, options at 160.
+    let c = kova.sys.zeros(240)
+    let ca = addr(c)
+    if WebpLib.config(ca, WEBP_ABI) == 0 { fail DecodeError { kind: .Decoder, what: "libwebp hat eine unpassende Version" } }
+    if want.side > 0 && long / 2 >= want.side {
+        w = max32((w.to_u64() * want.side.to_u64() / long.to_u64()).to_u32(), 1)
+        h = max32((h.to_u64() * want.side.to_u64() / long.to_u64()).to_u32(), 1)
+        kova.sys.wr32(ca, 188, 1)
+        kova.sys.wr32(ca, 192, w)
+        kova.sys.wr32(ca, 196, h)
+        p.reduced = true
+    }
+    let at = p.alloc(w, h, .Bgra8, want)?
+    kova.sys.wr32(ca, 200, 1)
+    kova.sys.wr32(ca, 40, WEBP_BGRA)
+    kova.sys.wr32(ca, 52, 1)
+    kova.sys.wr64(ca, 56, at)
+    kova.sys.wr32(ca, 64, p.stride.to_u32())
+    kova.sys.wr64(ca, 72, p.stride * h.to_u64())
+    let bad_end = WebpLib.decode(addr(d), d.len(), ca)
+    if bad_end != 0 {
+        // The incremental decoder keeps the rows that arrived.
+        let q = WebpLib.partial(0, 0, ca)
+        let rc2 = if q == 0 { 1i32 } else { WebpLib.update(q, addr(d), d.len()) }
+        if q != 0 { WebpLib.drop_partial(q) }
+        if !(rc2 == 0 || rc2 == 5) { fail bad("libwebp: ${webp_text(bad_end)}") }
+        p.may_alpha = true
+        p.note("Die Datei ist unvollständig, der fehlende Teil bleibt leer")
+    }
+    kova.sys.hold(c)
+}
+fn webp_text(rc: i32) -> str {
+    match rc { 1 => "zu wenig Speicher", 3 => "beschädigter Datenstrom", 4 => "nicht unterstützte Variante", 5 | 7 => "unvollständige Datei", _ => "Fehler $rc" }
+}

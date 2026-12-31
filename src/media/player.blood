@@ -1,0 +1,245 @@
+namespace kova.media
+
+/// Services of the player. The caller also provides `kova.sys.Win`, `kova.sys.Com`,
+/// `kova.image.Kern` and `std.tasks.PoolTasks`.
+pub layer Media = { Ff, Os, Tone, Calls, SoundCom }
+
+enum Feed { Media(Source), Film(Film) }
+
+@c_fn("kv_media_thread")
+fn decoder_thread(raw: u64) -> u32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, kova.codec.Codecs, kova.image.Kern, kova.image.Cms, std.tasks.PoolTasks, Ff, Os, Tone, Calls } {
+        match move std.hot.box_into_inner<Feed>(raw) {
+            .Media(s) => {
+                let m = move s
+                m.run()
+                m.close()
+            }
+            .Film(s) => {
+                let m = move s
+                m.run()
+                m.close()
+            }
+        }
+    }
+    0
+}
+
+const NEVER: f64 = 1.0e18
+
+/// What MEDIA says about the file, kept because the decoder can change later.
+struct Intro { w: u32 = 0, h: u32 = 0, fps: f64 = 0.0, title: str = "", artist: str = "", album: str = "", facts: Vec<(str, str)> = [] }
+
+struct Player {
+    p: kova.ipc.Port
+    link: Link
+    stamp: u32
+    kind: u32
+    duration: f64
+    frame_time: f64
+    has_video: bool
+    has_sound: bool
+    volume: f32
+    muted: bool
+    paused: bool
+    looping: bool
+    rate: f64
+    sound: Sound
+    timer: u64
+    intro: Intro = Intro {}
+    hardware: u32 = 0
+    /// Clock on the running time line.
+    running: bool = false
+    base_v: f64 = 0.0
+    base_t: f64 = 0.0
+    /// The device was started, but has not played a sample since.
+    arming: bool = false
+    armed_at: f64 = 0.0
+    armed_pos: f64 = 0.0
+    // Seek in flight, and the one that follows a quick one.
+    seeking: bool = false
+    seek_pos: f64 = 0.0
+    seek_exact: bool = true
+    waiting: Option<(f64, bool)> = .None
+    /// The next frame is shown whatever the clock says.
+    show_next: bool = false
+    /// Position is that of the shown frame, the clock follows on play.
+    stepped: bool = false
+    snap: bool = false
+    steps: u32 = 0
+    shown_pos: f64 = 0.0
+    ended: bool = false
+    stop_at: f64 = 1.0e18
+    stalled_at: f64 = - 1.0
+    // What the UI was told last.
+    told: u32 = 0
+    told_at: f64 = 0.0
+    dirty: bool = true
+}
+
+fn send_failed(p: kova.ipc.Port, stamp: u32, e: kova.codec.DecodeError) needs { kova.sys.Raw } {
+    let kind: u32 = match e.kind { .Unknown => 0, .Variant => 1, .Damaged => 2, .Limit => 3, .Decoder => 4, .Cancelled => 5, .Io => 6 }
+    let o = kova.ipc.Out {}
+    o.u(kova.ipc.FAILED)
+    o.u(stamp)
+    o.u(kind)
+    o.s(e.what)
+    let _ = p.reply(o.b)
+}
+
+/// Plays the file of the PLAY request `first`. Returns when STOP came (taken) or when another
+/// VIEW, THUMB, SCAN or PLAY waits in the port, which stays there for `Port.next`.
+pub fn play(p: kova.ipc.Port, first: Vec<u8>) needs { kova.codec.Player, Media } {
+    let i = kova.ipc.In { b: first.clone() }
+    let _ = i.u()
+    let stamp = i.u()
+    let path = i.s()
+    let volume = i.f()
+    let muted = i.u() != 0
+    let looping = i.u() != 0
+    let autoplay = i.u() != 0
+    let start = i.f()
+    let rate = i.f()
+    let max_w = i.u()
+    let max_h = i.u()
+    let hw = i.u() != 0
+    if !check_versions() {
+        send_failed(p, stamp, kova.codec.DecodeError { kind: .Decoder, what: "Die FFmpeg-Bibliotheken passen nicht zu dieser Version von Kova Image" })
+        return
+    }
+    let link = Link.new()
+    let s = Player {
+        p, link, stamp, kind: 1, duration: 0.0, frame_time: 0.04, has_video: true, has_sound: false
+        volume: clamp(volume, 0.0, 1.0).to_f32(), muted, paused: !autoplay, looping, rate: good_rate(rate), sound: Sound {}
+        timer: Os.create_timer(0, 0, 2, 0x1F0003)
+    }
+    let r = try s.prepare(path, max_w, max_h, hw)
+    match move r {
+        .Ok(feed) => {
+            let raw = std.hot.box_new_shared<Feed>(move feed)
+            let t = kova.sys.Win.create_thread(0, 0, Calls.thread().raw(), raw, 0, 0)
+            let index: u32 = 0
+            let mm = Os.mm_enter(kova.sys.wide("Playback"), mut index)
+            s.go(start, true)
+            s.run()
+            if mm != 0 { let _ = Os.mm_leave(mm) }
+            link.edit { mut c => c.quit = 1 }
+            let _ = kova.sys.Win.set_event(link.ev_dec)
+            let _ = kova.sys.Win.wait(t, 0xFFFF_FFFF)
+            let _ = kova.sys.Win.close(t)
+        }
+        .Err(e) => { if !(e.kind is .Cancelled) { send_failed(p, stamp, e) } }
+    }
+    if s.sound.event != 0 { s.sound.close() }
+    let _ = kova.sys.Win.close(s.timer)
+    link.free()
+    if p.peek() == kova.ipc.STOP { let _ = p.poll() }
+}
+fn clamp(v: f64, lo: f64, hi: f64) -> f64 { if !(v > lo) { lo } else if v > hi { hi } else { v } }
+fn good_rate(v: f64) -> f64 { if v > 0.0 { clamp(v, 0.25, 4.0) } else { 1.0 } }
+
+/// Opens the file and introduces it to the UI.
+fn Player.prepare(mut s: Player, path: str, max_w: u32, max_h: u32, hw: bool) -> Feed needs { kova.codec.Player, Media } fails { kova.codec.DecodeError } {
+    let file = open_file(path, s.p, s.link)?
+    let head = kova.sys.zeros(16)
+    let got: u32 = 0
+    let _ = kova.sys.Win.read_file(kova.sys.rd64(file, 0), kova.sys.Win.addr8(head, 0, 0), 16, mut got, 0)
+    let back: i64 = 0
+    let _ = kova.sys.Win.seek_file(kova.sys.rd64(file, 0), 0, mut back, 0)
+    let kind = film_kind(head)
+    if kind != "" {
+        let big = kova.sys.rd64(file, 16) > 1_073_741_824
+        let data = if big { [] } else { read_all(file) }
+        close_file(file)
+        if big { fail kova.codec.DecodeError { kind: .Limit, what: "Die Animation ist größer als 1 GB" } }
+        let f = open_film(s.link, s.p, move data, kind)?
+        s.kind = 3
+        s.has_video = true
+        let facts: Vec<(str, str)> = [("Container", kind.clone())]
+        if f.anim.frames > 0 { facts.push(("Bilder", "${f.anim.frames}")) }
+        facts.push(("Wiederholungen", if f.anim.loops == 0 { "endlos" } else { "${f.anim.loops}" }))
+        s.intro = Intro { w: f.anim.w, h: f.anim.h, facts: move facts }
+        s.introduce()
+        s.pool(f.screen)
+        return .Film(move f)
+    }
+    let m = Source { link: s.link, port: s.p, file, want_hw: hw }
+    let r = try s.prepare_media(mut m, max_w, max_h)
+    if r is .Err(e) {
+        let bad = kova.codec.DecodeError { kind: e.kind, what: e.what.clone() }
+        m.close()
+        fail bad
+    }
+    .Media(move m)
+}
+fn Player.prepare_media(mut s: Player, mut m: Source, max_w: u32, max_h: u32) needs { kova.codec.Player, Media } fails { kova.codec.DecodeError } {
+    m.open_streams()?
+    s.has_video = m.v.index >= 0
+    s.has_sound = m.a.index >= 0
+    s.duration = m.duration
+    let size: (u32, u32) = (0, 0)
+    let cover = false
+    if s.has_video {
+        s.frame_time = 1.0 / m.fps
+        size = m.look()
+        m.screen.allocate(size.0, size.1, max_w, max_h, false)?
+    } else {
+        s.kind = 2
+        if m.cover(max_w, max_h) is .Some(c) {
+            size = c
+            cover = true
+        }
+    }
+    s.hardware = if m.hw { 1 } else { 0 }
+    s.link.edit { mut c => c.hardware = s.hardware }
+    s.intro = Intro { w: size.0, h: size.1, fps: m.fps, title: m.tag(b"title\0"), artist: m.tag(b"artist\0"), album: m.tag(b"album\0"), facts: m.facts() }
+    s.introduce()
+    if m.screen.count > 0 { s.pool(m.screen) }
+    if cover { s.announce(Shot { slot: 0, index: 0, v: 0.0, pos: 0.0 }) }
+    if s.has_sound { s.sound = Sound.new(s.link.ev_main) }
+}
+fn Player.introduce(s: Player) needs { kova.sys.Raw } {
+    let o = kova.ipc.Out {}
+    o.u(kova.ipc.MEDIA)
+    o.u(s.stamp)
+    o.u(s.kind)
+    o.u(s.intro.w)
+    o.u(s.intro.h)
+    o.f(s.duration)
+    o.f(s.intro.fps)
+    o.s(s.intro.title)
+    o.s(s.intro.artist)
+    o.s(s.intro.album)
+    o.u(s.intro.facts.len().to_u32())
+    for (k, v) in s.intro.facts {
+        o.s(k)
+        o.s(v)
+    }
+    let _ = s.p.reply(o.b)
+}
+fn Player.pool(s: Player, x: Screen) needs { kova.sys.Raw } {
+    let o = kova.ipc.Out {}
+    o.u(kova.ipc.POOL)
+    o.u(s.stamp)
+    o.q(x.section)
+    o.u(x.w)
+    o.u(x.h)
+    o.u(x.count)
+    let _ = s.p.reply(o.b)
+}
+fn Player.announce(s: Player, x: Shot) needs { kova.sys.Raw } {
+    s.p.slot_take(x.slot.to_u64())
+    let o = kova.ipc.Out {}
+    o.u(kova.ipc.FRAME)
+    o.u(s.stamp)
+    o.u(x.slot)
+    o.f(x.pos)
+    o.u(x.index)
+    if !s.p.reply(o.b) { kova.sys.wr32(s.p.base, 32 + x.slot.to_u64() * 4, 0) }
+}
+/// Sends MEDIA again after the switch between graphics card and software decoder.
+fn Player.tell_hardware(mut s: Player, on: u32) needs { kova.sys.Raw } {
+    s.hardware = on
+    for f in mut s.intro.facts { if f.0 == "Decoder" { f.1 = decoder_title(on != 0) } }
+    s.introduce()
+}

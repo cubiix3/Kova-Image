@@ -1,0 +1,178 @@
+namespace kova.codec
+
+/// Why a decoder gave up. The selection stage decides from this whether another decoder may help.
+@derive(Copy, Eq)
+pub enum Fault {
+    Unknown
+    Variant
+    Damaged
+    Limit
+    Decoder
+    Cancelled
+    Io
+}
+pub struct DecodeError { kind: Fault, what: str }
+
+/// Layout of the pixels a decoder leaves in `Picture.raw`.
+@derive(Copy, Eq)
+pub enum Raw {
+    /// Finished 8 bit pixels, already in the shared section.
+    Bgra8
+    /// The same section, but red comes first. `finish` swaps in place.
+    Rgba8Direct
+    Rgba16
+    /// Linear light, scene referred. 1.0 is diffuse white.
+    LinearF32
+    Cmyk8
+}
+
+/// What the caller wants from one decode.
+pub struct Want {
+    path: str
+    /// Longest side that is useful. 0 asks for every pixel.
+    side: u32 = 0
+    page: u32 = 0
+    mip: u32 = 0
+    face: u32 = 0
+    /// Most bytes the finished pixels may use.
+    budget: u64 = 4_294_967_296
+    /// Address of a u32 that changes when the request is stale, or 0.
+    live: u64 = 0
+    stamp: u32 = 0
+    threads: u64 = 4
+    /// 0 prefers the camera preview inside a RAW file, 1 develops the sensor data.
+    develop: u32 = 0
+    /// False ignores embedded colour profiles.
+    icc: bool = true
+    /// Profile of the monitor. Empty means sRGB.
+    screen: Vec<u8> = []
+}
+
+pub struct Texture {
+    layout: str = ""
+    dxgi: u32 = 0
+    mips: u32 = 1
+    faces: u32 = 1
+    layers: u32 = 1
+    depth: u32 = 1
+    alpha: str = ""
+    bytes: u64 = 0
+}
+
+pub struct Picture {
+    w: u32 = 0
+    h: u32 = 0
+    /// Size of the source before any scaled decode, in stored orientation.
+    src_w: u32 = 0
+    src_h: u32 = 0
+    raw: Raw = .Bgra8
+    buf: u64 = 0
+    stride: u64 = 0
+    section: u64 = 0
+    bits: u64 = 0
+    bytes: u64 = 0
+    may_alpha: bool = false
+    premultiplied: bool = false
+    opaque: bool = true
+    orient: u32 = 1
+    icc: Vec<u8> = []
+    exif: Vec<u8> = []
+    pages: u32 = 1
+    frames: u32 = 1
+    page_word: str = "Seite"
+    decoder: str = ""
+    format: str = ""
+    variant: str = ""
+    depth: u32 = 8
+    space: str = ""
+    peak: f32 = 1.0
+    /// Decoding gamma of files that state one instead of a profile. 0 means sRGB.
+    gamma: f32 = 0.0
+    texture: Option<Texture> = .None
+    notes: Vec<str> = []
+    info: Vec<(str, str)> = []
+    /// Decoded at reduced size; the full picture is still to come.
+    reduced: bool = false
+}
+
+pub fn bad(what: str) -> DecodeError { DecodeError { kind: .Damaged, what: what.clone() } }
+pub fn variant(what: str) -> DecodeError { DecodeError { kind: .Variant, what: what.clone() } }
+
+pub fn Want.stale(w: Want) -> bool needs { std.Unsafe } {
+    w.live != 0 && kova.sys.rd32(w.live, 0) != w.stamp
+}
+
+/// Bytes of a picture and all its halved levels.
+pub fn pyramid_bytes(w: u32, h: u32) -> u64 {
+    let total: u64 = 0
+    let a = w.to_u64()
+    let b = h.to_u64()
+    // Sizes no address space can hold; the sums below would overflow.
+    if a * b > 0xFFFF_FFFF_FFFF { return std.u64.MAX }
+    loop {
+        total += a * b * 4
+        if a <= 256 && b <= 256 { break }
+        a = (a + 1) / 2
+        b = (b + 1) / 2
+    }
+    total
+}
+
+/// Creates the shared section for the finished pixels and points `bits` at level 0.
+pub fn Picture.section_for(mut p: Picture, w: u32, h: u32, budget: u64) needs { kova.sys.Raw } fails { DecodeError } {
+    if w == 0 || h == 0 { fail bad("Das Bild hat keine Fläche") }
+    let bytes = pyramid_bytes(w, h)
+    if bytes > budget {
+        fail DecodeError { kind: .Limit, what: "Das Bild braucht ${bytes / 1_048_576} MB, erlaubt sind ${budget / 1_048_576} MB" }
+    }
+    let s = kova.sys.Win.create_mapping(0xFFFF_FFFF_FFFF_FFFF, 0, 4, (bytes >> 32).to_u32(), bytes.to_u32(), 0)
+    let at = if s != 0 { kova.sys.Win.map_view(s, 6, 0, 0, 0) } else { 0u64 }
+    if at == 0 {
+        if s != 0 { let _ = kova.sys.Win.close(s) }
+        fail DecodeError { kind: .Limit, what: "Für ${bytes / 1_048_576} MB Pixeldaten ist kein Speicher frei" }
+    }
+    p.section = s
+    p.bits = at
+    p.bytes = bytes
+    p.w = w
+    p.h = h
+}
+
+/// Allocates the buffer a decoder writes to. 8 bit BGRA goes straight into the section.
+pub fn Picture.alloc(mut p: Picture, w: u32, h: u32, raw: Raw, want: Want) -> u64 needs { kova.sys.Raw } fails { DecodeError } {
+    p.raw = raw
+    p.w = w
+    p.h = h
+    if p.src_w == 0 {
+        p.src_w = w
+        p.src_h = h
+    }
+    let px: u64 = match raw { .Rgba16 => 8, .LinearF32 => 16, _ => 4 }
+    p.stride = w.to_u64() * px
+    if raw is .Bgra8 | .Rgba8Direct {
+        p.section_for(w, h, want.budget)?
+        p.buf = p.bits
+        return p.buf
+    }
+    if w == 0 || h == 0 { fail bad("Das Bild hat keine Fläche") }
+    let n = p.stride * h.to_u64()
+    if n > want.budget.saturating_mul(4) || pyramid_bytes(w, h) > want.budget {
+        fail DecodeError { kind: .Limit, what: "Das Bild braucht ${n / 1_048_576} MB zum Dekodieren" }
+    }
+    p.buf = kova.sys.Win.valloc(0, n, 0x3000, 4)
+    if p.buf == 0 { fail DecodeError { kind: .Limit, what: "Für ${n / 1_048_576} MB ist kein Speicher frei" } }
+    p.buf
+}
+
+/// Frees everything the picture still owns.
+pub fn Picture.drop_pixels(mut p: Picture) needs { kova.sys.Raw } {
+    if p.buf != 0 && p.buf != p.bits { let _ = kova.sys.Win.vfree(p.buf, 0, 0x8000) }
+    if p.bits != 0 { let _ = kova.sys.Win.unmap_view(p.bits) }
+    if p.section != 0 { let _ = kova.sys.Win.close(p.section) }
+    p.buf = 0
+    p.bits = 0
+    p.section = 0
+}
+
+pub fn Picture.note(mut p: Picture, s: str) { p.notes.push(s.clone()) }
+pub fn Picture.fact(mut p: Picture, k: str, v: str) { p.info.push((k.clone(), v.clone())) }
