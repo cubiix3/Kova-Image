@@ -20,6 +20,7 @@ try {
     blood build kova.main @mode -o "$out/kova-image.exe"
     blood build kova.shell --emit cdylib @mode -o "$out/kova_thumbnails.dll"
 } finally { Pop-Location }
+if (-not (llvm-readobj --file-headers "$out/kova-image.exe" | Select-String 'IMAGE_SUBSYSTEM_WINDOWS_GUI')) { throw 'The program would open a console window.' }
 
 # Ship what the program loads and what those libraries import, nothing else.
 $queue = [Collections.Generic.Queue[string]]::new()
