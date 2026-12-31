@@ -1,0 +1,327 @@
+namespace kova.media
+
+/// Presenter: commands, clock, sound and the moment each frame is announced.
+fn Player.run(mut s: Player) needs { kova.sys.Raw, Media } {
+    loop {
+        while !leaving(s.p) {
+            let .Some(m) = s.p.poll() else { break }
+            s.command(m)
+        }
+        if leaving(s.p) { return }
+        if s.has_sound && s.sound.hz == 0 { s.connect() }
+        if s.sound.changed() {
+            s.connect()
+            s.go(s.position(s.link.get()), true)
+        }
+        let c = s.link.get()
+        if c.hardware != s.hardware { s.tell_hardware(c.hardware) }
+        if c.failed != 0 && c.gen == 1 {
+            send_failed(s.p, s.stamp, kova.codec.bad("Die Mediendatei enthält keine lesbaren Daten"))
+            return
+        }
+        let rest = s.tick(c)
+        s.sleep(rest)
+    }
+}
+/// Opens the sound device. Without one the file plays silently on the system clock.
+fn Player.connect(mut s: Player) needs { kova.sys.Raw, Media } {
+    if !s.sound.open() { s.sound.hz = 48000 }
+    let hz = s.sound.hz
+    s.link.edit { mut c => c.hz = hz }
+    let _ = kova.sys.Win.set_event(s.link.ev_dec)
+}
+
+fn Player.command(mut s: Player, m: Vec<u8>) needs { kova.sys.Raw, Media } {
+    let i = kova.ipc.In { b: m.clone() }
+    let kind = i.u()
+    if i.u() != s.stamp { return }
+    let c = s.link.get()
+    match kind {
+        kova.ipc.PAUSE => {
+            s.paused = i.u() != 0
+            s.steps = 0
+            if !s.paused {
+                if s.ended { s.go(0.0, true) } else if s.stepped && s.has_sound { s.go(s.shown_pos, true) }
+                s.stepped = false
+            }
+        }
+        kova.ipc.SEEK => {
+            let to = i.f()
+            s.go(to, i.u() != 0)
+        }
+        kova.ipc.VOLUME => {
+            s.volume = clamp(i.f(), 0.0, 1.0).to_f32()
+            s.muted = i.u() != 0
+        }
+        kova.ipc.LOOP => {
+            s.looping = i.u() != 0
+            let on = s.looping
+            let v = c.now()
+            // Repeats that are already queued end at the next seam.
+            s.stop_at = if on || c.lap <= 0.0 { NEVER } else if v < c.wrap { c.wrap } else { c.wrap + (((v - c.wrap) / c.lap).floor() + 1.0) * c.lap }
+            s.link.edit { mut n =>
+                n.looping = if on { 1 } else { 0 }
+                if on && n.length > 0.02 { n.eof = 0 }
+            }
+            let _ = kova.sys.Win.set_event(s.link.ev_dec)
+        }
+        kova.ipc.STEP => s.step(i.u().to_i32(), c)
+        kova.ipc.RATE => {
+            let at = s.position(c)
+            s.rate = good_rate(i.f())
+            s.go(at, true)
+        }
+        _ => {}
+    }
+    s.dirty = true
+}
+fn Player.step(mut s: Player, n: i32, c: Ctl) needs { kova.sys.Raw, Media } {
+    if !s.has_video || n == 0 { return }
+    s.paused = true
+    s.ended = false
+    if n > 0 {
+        s.steps += n.to_u32()
+        return
+    }
+    let from = if s.seeking { s.seek_pos } else if s.steps > 0 { s.shown_pos + s.steps.to_f64() * s.frame_time } else { s.shown_pos }
+    s.steps = 0
+    // Just before the shown frame lies the one that precedes it.
+    s.go(from - (- n - 1).to_f64() * s.frame_time - 0.001, true)
+    s.snap = true
+}
+/// Starts a seek. A quick one always finishes first, or dragging would never show a picture.
+fn Player.go(mut s: Player, to: f64, exact: bool) needs { kova.sys.Raw, Media } {
+    let t = clamp(to, 0.0, if s.duration > 0.0 { s.duration } else { NEVER })
+    s.seek_pos = t
+    s.ended = false
+    s.stepped = false
+    s.snap = false
+    s.steps = 0
+    s.stop_at = NEVER
+    s.dirty = true
+    if s.seeking && !s.seek_exact {
+        s.waiting = .Some((t, exact))
+        return
+    }
+    s.waiting = .None
+    s.halt()
+    s.sound.flush()
+    s.seeking = true
+    s.seek_exact = exact
+    let old = s.link.get()
+    s.link.edit { mut n =>
+        n = Ctl { gen: old.gen + 1, target: t, exact: if exact { 1 } else { 0 }, looping: if s.looping { 1 } else { 0 }, rate: s.rate, hz: old.hz, length: old.length, hardware: old.hardware, clock_v: t }
+    }
+    let _ = kova.sys.Win.set_event(s.link.ev_dec)
+}
+fn Player.halt(mut s: Player) needs { kova.sys.Raw, Media } {
+    if s.running || s.arming { s.sound.stop() }
+    if s.running { s.base_v = s.link.get().now() }
+    s.running = false
+    s.arming = false
+    s.publish()
+}
+/// The decoder skips late frames by this clock.
+fn Player.publish(s: Player) needs { kova.sys.Raw, Os } {
+    s.link.edit { mut c =>
+        c.running = if s.running { 1 } else { 0 }
+        c.clock_v = s.base_v
+        c.clock_t = s.base_t
+    }
+}
+
+/// Place in the file for a time on the running line.
+fn Player.place(s: Player, c: Ctl, v: f64) -> f64 {
+    let at = if c.lap > 0.0 && v >= c.wrap { (v - c.wrap) % c.lap } else { v }
+    clamp(at, 0.0, if s.duration > 0.0 { s.duration } else { NEVER })
+}
+fn Player.position(s: Player, c: Ctl) -> f64 needs { kova.sys.Win } {
+    if s.seeking { s.seek_pos } else if s.stepped { s.shown_pos } else if s.ended && s.duration > 0.0 { s.duration } else { s.place(c, c.now()) }
+}
+
+/// Does everything that is due and answers how many seconds nothing will be.
+fn Player.tick(mut s: Player, c0: Ctl) -> f64 needs { kova.sys.Raw, Media } {
+    let c = c0
+    if c.length > 0.0 && (c.length - s.duration).abs() > 0.001 {
+        s.duration = c.length
+        s.dirty = true
+    }
+    if s.seeking && c.ready != 0 && (!s.has_video || c.queued > 0 || c.eof != 0) {
+        s.seeking = false
+        s.base_v = c.start
+        s.publish()
+        s.show_next = s.has_video && c.queued > 0
+        s.dirty = true
+    }
+    if s.show_next || (s.steps > 0 && !s.seeking && !s.running && c.queued > 0) {
+        let x = s.show(c)
+        if !s.show_next { s.steps -= 1 }
+        if s.snap || !s.show_next {
+            s.stepped = true
+            s.base_v = x.v
+            s.publish()
+        }
+        s.snap = false
+        s.show_next = false
+        s.dirty = true
+        if s.steps > 0 { return 0.0 }
+    }
+    if s.steps > 0 && c.eof != 0 && c.queued == 0 { s.steps = 0 }
+    if s.waiting is .Some(w) && !s.seeking {
+        s.seek_exact = true
+        s.go(w.0, w.1)
+        return 0.0
+    }
+    let want = !s.paused && !s.ended && !s.seeking
+    if !want && (s.running || s.arming) { s.halt() }
+    if want { s.drive(s.link.get()) }
+    c = s.link.get()
+    let v = c.now()
+    let rest = NEVER
+    if s.running {
+        // Without a device the clock itself uses up the sound.
+        if s.has_sound && !s.sound.live() {
+            let due = min(((v - c.start) * c.per_second.to_f64()).to_u64(), c.written)
+            if due > c.taken {
+                s.link.edit { mut n => n.taken = due }
+                let _ = kova.sys.Win.set_event(s.link.ev_dec)
+            }
+        }
+        while c.queued > 1 && s.link.shot(c.first + 1).v <= v + 0.0005 { s.discard(mut c) }
+        if c.queued > 0 {
+            let due = (s.link.shot(c.first).v - v) / c.rate
+            if due <= 0.0005 {
+                let _ = s.show(c)
+                c = s.link.get()
+            }
+            if c.queued > 0 { rest = (s.link.shot(c.first).v - v) / c.rate }
+        }
+        let end = if s.stop_at < NEVER { s.stop_at } else if c.eof != 0 { c.end } else { NEVER }
+        if v >= end {
+            s.halt()
+            s.ended = true
+            s.paused = true
+            if s.duration <= 0.0 { s.duration = s.place(c, end) }
+        } else if (end - v) / c.rate < rest { rest = (end - v) / c.rate }
+    }
+    let told = s.report(c)
+    if told < rest { told } else { rest }
+}
+/// Gets the clock going, keeps it on the sound device and notices when the decoder falls behind.
+fn Player.drive(mut s: Player, c: Ctl) needs { kova.sys.Raw, Media } {
+    let t = seconds()
+    let have = c.written - c.taken
+    if !s.running && !s.arming {
+        let ready = c.eof != 0 || ((!s.has_video || c.queued > 0) && (!s.has_sound || have >= (c.hz / 10).to_u64()))
+        if !ready { return }
+        if !s.sound.live() {
+            s.running = true
+            s.base_t = t
+            s.publish()
+            return
+        }
+        s.armed_pos = match s.sound.heard() { .Some(h) => h.0, .None => 0.0 }
+        s.armed_at = t
+        s.arming = s.sound.feed(s.link, s.gain()) && s.sound.start()
+        if !s.arming { s.lose_sound() }
+        return
+    }
+    if s.sound.live() {
+        if !s.sound.feed(s.link, s.gain()) {
+            s.lose_sound()
+            return
+        }
+        let .Some(h) = s.sound.heard() else {
+            s.lose_sound()
+            return
+        }
+        if s.arming {
+            if h.0 <= s.armed_pos {
+                // A device that never starts must not stop the picture.
+                if t > s.armed_at + 1.0 { s.lose_sound() }
+                return
+            }
+            s.arming = false
+            s.running = true
+        }
+        let per = if c.per_second > 0 { s.sound.hz.to_f64() / c.per_second.to_f64() } else { c.rate }
+        let real = c.start + (h.0 + t - h.1) * per
+        let now = s.link.get().now()
+        // Small steps towards the device, whose reports jitter; the pictures follow a smooth clock.
+        s.base_v = if c.running == 0 || (real - now).abs() > 0.04 { real } else { now + (real - now) * 0.03 }
+        s.base_t = t
+        s.publish()
+        if have == 0 && c.eof == 0 && h.0 * s.sound.hz.to_f64() + 1.0 >= c.taken.to_f64() { s.halt() }
+    } else if c.eof == 0 && s.has_video && c.queued == 0 && c.now() > c.start && s.behind(c) {
+        s.halt()
+    }
+}
+/// Half a second without a new picture: better wait for the disk than run ahead.
+fn Player.behind(s: Player, c: Ctl) -> bool needs { kova.sys.Win } { s.place(c, c.now()) - s.shown_pos > 0.5 + 2.0 * s.frame_time }
+fn Player.gain(s: Player) -> f32 { if s.muted { 0.0 } else { s.volume } }
+/// The device vanished: try the new default one and go on from the same place.
+fn Player.lose_sound(mut s: Player) needs { kova.sys.Raw, Media } {
+    let at = s.position(s.link.get())
+    s.sound.shut()
+    s.connect()
+    s.go(at, true)
+}
+
+/// Announces the head of the queue.
+fn Player.show(mut s: Player, c: Ctl) -> Shot needs { kova.sys.Raw, Media } {
+    let x = s.link.shot(c.first)
+    s.announce(x)
+    s.shown_pos = x.pos
+    let copy = c
+    s.discard(mut copy)
+    x
+}
+fn Player.discard(s: Player, mut c: Ctl) needs { kova.sys.Raw, Media } {
+    let slot = s.link.shot(c.first).slot
+    s.link.edit { mut n =>
+        n.first += 1
+        n.queued -= 1
+        n.held = n.held & ~(1u32 << slot)
+        c = n
+    }
+    let _ = kova.sys.Win.set_event(s.link.ev_dec)
+}
+
+/// Sends STATE when something changed, and four times per second while sound plays.
+fn Player.report(mut s: Player, c: Ctl) -> f64 needs { kova.sys.Raw, Media } {
+    let t = seconds()
+    let idle = !s.paused && !s.ended && !s.running
+    if !idle { s.stalled_at = - 1.0 } else if s.stalled_at < 0.0 { s.stalled_at = t }
+    // Short waits after a seek are not worth a spinner.
+    let late = idle && t - s.stalled_at >= 0.2
+    let now: u32 = (if s.paused { 1 } else { 0 }) | (if s.ended { 2 } else { 0 }) | (if late { 4 } else { 0 })
+    let steady = s.has_sound && s.running
+    if s.dirty || now != s.told || (steady && t - s.told_at >= 0.25) {
+        let o = kova.ipc.Out {}
+        o.u(kova.ipc.STATE)
+        o.u(s.stamp)
+        o.f(s.position(c))
+        o.f(s.duration)
+        o.u(if s.paused { 1 } else { 0 })
+        o.u(if s.ended { 1 } else { 0 })
+        o.u(if late { 1 } else { 0 })
+        if s.p.reply(o.b) {
+            s.told = now
+            s.told_at = t
+            s.dirty = false
+        }
+    }
+    if steady { s.told_at + 0.25 - t } else if idle && !late { s.stalled_at + 0.2 - t } else { NEVER }
+}
+
+fn Player.sleep(s: Player, rest: f64) needs { kova.sys.Raw, Media } {
+    if rest <= 0.0 { return }
+    let hs: Vec<u64> = [s.p.ev_req, s.p.parent, s.link.ev_main]
+    if s.sound.event != 0 { hs.push(s.sound.event) }
+    if rest < 1000.0 {
+        let due = - (rest * 10_000_000.0).to_i64() - 1
+        let _ = Os.set_timer(s.timer, mut due, 0, 0, 0, 0)
+        hs.push(s.timer)
+    }
+    if kova.sys.Win.wait_many(hs.len().to_u32(), hs, 0, 0xFFFF_FFFF) == 1 { kova.sys.Win.exit_process(0) }
+}

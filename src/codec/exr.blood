@@ -1,0 +1,340 @@
+namespace kova.codec
+
+pub shareable extern service ExrLib {
+    fn start(mut c: u64, @ptr name: [u8], init: u64) -> i32 = "exr_start_read"
+    fn finish(mut c: u64) -> i32 = "exr_finish"
+    fn count(c: u64, mut n: i32) -> i32 = "exr_get_count"
+    fn name(c: u64, part: i32, mut s: u64) -> i32 = "exr_get_name"
+    fn storage(c: u64, part: i32, mut k: i32) -> i32 = "exr_get_storage"
+    fn compression(c: u64, part: i32, mut k: i32) -> i32 = "exr_get_compression"
+    fn window(c: u64, part: i32, @ptr mut box: [i32]) -> i32 = "exr_get_data_window"
+    fn channels(c: u64, part: i32, mut list: u64) -> i32 = "exr_get_channels"
+    fn lines(c: u64, part: i32, mut n: i32) -> i32 = "exr_get_scanlines_per_chunk"
+    fn tiles(c: u64, part: i32, mut w: u32, mut h: u32, mut level: i32, mut round: i32) -> i32 = "exr_get_tile_descriptor"
+    fn colours(c: u64, part: i32, @ptr name: [u8], @ptr mut v: [f32]) -> i32 = "exr_attr_get_chromaticities"
+    fn row_info(c: u64, part: i32, y: i32, info: u64) -> i32 = "exr_read_scanline_chunk_info"
+    fn tile_info(c: u64, part: i32, x: i32, y: i32, lx: i32, ly: i32, info: u64) -> i32 = "exr_read_tile_chunk_info"
+    fn begin(c: u64, part: i32, info: u64, dec: u64) -> i32 = "exr_decoding_initialize"
+    fn again(c: u64, part: i32, info: u64, dec: u64) -> i32 = "exr_decoding_update"
+    fn routines(c: u64, part: i32, dec: u64) -> i32 = "exr_decoding_choose_default_routines"
+    fn run(c: u64, part: i32, dec: u64) -> i32 = "exr_decoding_run"
+    fn end(c: u64, dec: u64) -> i32 = "exr_decoding_destroy"
+    fn chunks(j: ExrJob, from: u32, to: u32) -> u32 = "kv_exr_chunks"
+}
+extern service ExrHooks {
+    @c_symbol("kc_exr_read") fn read() -> std.ffi.CFn<u64>
+    @c_symbol("kc_exr_size") fn size() -> std.ffi.CFn<u64>
+    @c_symbol("kc_exr_quiet") fn quiet() -> std.ffi.CFn<u64>
+}
+/// Reads at an offset, so several threads can use one open file.
+@c_fn("kc_exr_read") fn exr_read(_c: u64, m: u64, to: u64, n: u64, off: u64, _e: u64) -> i64 {
+    provide { std.Unsafe, kova.sys.Win } {
+        let len = kova.sys.rd64(m, 8)
+        if off >= len { return 0 }
+        let k = least(n, len - off)
+        let _ = kova.sys.Win.memcpy(to, kova.sys.rd64(m, 0) + off, k)
+        k.to_i64()
+    }
+}
+@c_fn("kc_exr_size") fn exr_size(_c: u64, m: u64) -> i64 { provide { std.Unsafe } { length(m).to_i64() } }
+@c_fn("kc_exr_quiet") fn exr_quiet(_c: u64, _code: i32, _text: u64) {}
+
+/// Where decoded channels go. Up to four planes or interleaved slots of 32 bit floats.
+@derive(Copy) @repr(C)
+pub struct ExrJob {
+    ctx: u64
+    part: i32
+    x: i32
+    y: i32
+    w: u32
+    h: u32
+    /// Tile size, or lines per chunk with `tw` 0.
+    tw: u32
+    th: u32
+    /// Channel number, target address, and distances for each slot.
+    chan: [u32; 4]
+    to: [u64; 4]
+    step: [u32; 4]
+    line: [u32; 4]
+    sx: [u32; 4]
+    sy: [u32; 4]
+}
+
+@c_fn("kv_exr_chunks")
+fn exr_chunks(j: ExrJob, from: u32, to: u32) -> u32 {
+    provide { std.Unsafe, kova.sys.Win, ExrLib } {
+        let info = kova.sys.zeros(64)
+        let dec = kova.sys.zeros(528)
+        let ia = addr(info)
+        let da = addr(dec)
+        defer kova.sys.hold(info)
+        defer kova.sys.hold(dec)
+        kova.sys.wr64(da, 0, 528)
+        let failed: u32 = 0
+        let ready = false
+        let across = if j.tw > 0 { (j.w + j.tw - 1) / j.tw } else { 1 }
+        for i in from..to {
+            let x = if j.tw > 0 { i % across * j.tw } else { 0 }
+            let y = i / across * j.th
+            let rc = if j.tw > 0 { ExrLib.tile_info(j.ctx, j.part, (i % across).to_i32(), (i / across).to_i32(), 0, 0, ia) } else { ExrLib.row_info(j.ctx, j.part, j.y.wrapping_add(y.to_i32()), ia) }
+            if rc == 0 { rc = if ready { ExrLib.again(j.ctx, j.part, ia, da) } else { ExrLib.begin(j.ctx, j.part, ia, da) } }
+            if rc != 0 {
+                failed += 1
+                continue
+            }
+            let list = kova.sys.rd64(da, 8)
+            for c in 0..kova.sys.rd16(da, 16).to_u32() {
+                let q = list + c.to_u64() * 48
+                kova.sys.wr64(q, 40, 0)
+                for s in 0..4u64 {
+                    if j.chan[s] != c || j.to[s] == 0 { continue }
+                    kova.sys.wr16(q, 28, 4)
+                    kova.sys.wr16(q, 30, 2)
+                    kova.sys.wr32(q, 32, j.step[s])
+                    kova.sys.wr32(q, 36, j.line[s])
+                    kova.sys.wr64(q, 40, j.to[s] + (y / j.sy[s]).to_u64() * j.line[s].to_u64() + (x / j.sx[s]).to_u64() * j.step[s].to_u64())
+                }
+            }
+            if !ready { rc = ExrLib.routines(j.ctx, j.part, da) }
+            ready = true
+            if rc == 0 { rc = ExrLib.run(j.ctx, j.part, da) }
+            if rc != 0 { failed += 1 }
+        }
+        if ready { let _ = ExrLib.end(j.ctx, da) }
+        failed
+    }
+}
+
+struct Channel { name: str, sx: u32, sy: u32, kind: u32 }
+
+/// The channel `c` of the wanted layer: "R" or "beauty.R".
+fn channel_of(all: [Channel], layer: str, c: str) -> u32 {
+    for i in 0..all.len() { if all[i].name.eq("$layer$c") { return i.to_u32() } }
+    ABSENT
+}
+
+pub fn exr(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, ExrLib, ExrHooks, Tone, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "OpenEXR"
+    p.format = "OpenEXR"
+    let m = memory(d)
+    defer kova.sys.hold(m)
+    let init = kova.sys.zeros(112)
+    let ia = addr(init)
+    kova.sys.wr64(ia, 0, 112)
+    kova.sys.wr64(ia, 8, ExrHooks.quiet().raw())
+    kova.sys.wr64(ia, 32, m.at())
+    kova.sys.wr64(ia, 40, ExrHooks.read().raw())
+    kova.sys.wr64(ia, 48, ExrHooks.size().raw())
+    kova.sys.wr32(ia, 96, 2)
+    let c: u64 = 0
+    let rc = ExrLib.start(mut c, b"image\0", ia)
+    kova.sys.hold(init)
+    if rc != 0 || c == 0 { fail bad("OpenEXR kann den Dateikopf nicht lesen (Fehler $rc)") }
+    defer ExrLib.finish(mut c)
+    let parts: i32 = 1
+    let _ = ExrLib.count(c, mut parts)
+    p.pages = max32(parts.to_u32(), 1)
+    p.page_word = "Teilbild"
+    let part = min32(want.page, p.pages - 1).to_i32()
+    let store: i32 = 0
+    let _ = ExrLib.storage(c, part, mut store)
+    if store > 1 { fail variant("OpenEXR mit Tiefendaten (Deep Data)") }
+    let box: Vec<i32> = [0, 0, - 1, - 1]
+    let _ = ExrLib.window(c, part, mut box)
+    let wide = box[2].to_i64() - box[0].to_i64() + 1
+    let tall = box[3].to_i64() - box[1].to_i64() + 1
+    if wide <= 0 || tall <= 0 || wide > 0x7FFF_FFFF || tall > 0x7FFF_FFFF { fail bad("OpenEXR ohne gültige Größe") }
+    let w = wide.to_u32()
+    let h = tall.to_u32()
+    if pyramid_bytes(w, h) > want.budget { fail DecodeError { kind: .Limit, what: "Das Bild mit $w x $h Bildpunkten ist zu groß" } }
+    let list: u64 = 0
+    let _ = ExrLib.channels(c, part, mut list)
+    let all: Vec<Channel> = []
+    if list != 0 {
+        let at = kova.sys.rd64(list, 8)
+        for i in 0..least(kova.sys.rd32(list, 0).to_u64(), 1024) {
+            let e = at + i * 32
+            all.push(Channel { name: kova.sys.cstr_at(kova.sys.rd64(e, 8), 255), kind: kova.sys.rd32(e, 16), sx: max32(kova.sys.rd32(e, 24), 1), sy: max32(kova.sys.rd32(e, 28), 1) })
+        }
+    }
+    if all.len() == 0 { fail bad("OpenEXR ohne Bildkanäle") }
+    // Plain names first, otherwise the first layer that has colour.
+    let layer = ""
+    if channel_of(all, "", "R") == ABSENT && channel_of(all, "", "Y") == ABSENT {
+        for q in all { if q.name.ends_with(".R") || q.name.ends_with(".Y") {
+            layer = q.name[0..q.name.len() - 1].clone()
+            break
+        } }
+    }
+    let rgb: [u32; 3] = [channel_of(all, layer, "R"), channel_of(all, layer, "G"), channel_of(all, layer, "B")]
+    let y = channel_of(all, layer, "Y")
+    let ry = channel_of(all, layer, "RY")
+    let by = channel_of(all, layer, "BY")
+    let alpha = channel_of(all, layer, "A")
+    let colour = rgb[0] != ABSENT || rgb[1] != ABSENT || rgb[2] != ABSENT
+    let chroma = !colour && y != ABSENT && ry != ABSENT && by != ABSENT
+    let one = if y != ABSENT { y } else { 0u32 }
+    let bits = match all[(if colour { least(rgb[0].to_u64(), least(rgb[1].to_u64(), rgb[2].to_u64())) } else { one.to_u64() })].kind { 1 => 16u32, _ => 32 }
+    p.depth = bits
+    p.space = "linear"
+    let squeeze: i32 = 0
+    let _ = ExrLib.compression(c, part, mut squeeze)
+    let names: [str; 12] = ["unkomprimiert", "RLE", "ZIPS", "ZIP", "PIZ", "PXR24", "B44", "B44A", "DWAA", "DWAB", "HTJ2K", "HTJ2K"]
+    p.variant = "$bits Bit ${if chroma { "Luminanz/Farbdifferenz" } else if colour { "RGB" } else { "Kanal ${all[one.to_u64()].name}" }}${if alpha != ABSENT { " mit Alpha" } else { "" }}, ${if squeeze >= 0 && squeeze < 12 { names[squeeze.to_u64()] } else { "Kompression $squeeze" }}${if store == 1 { ", Kacheln" } else { "" }}"
+    let shown = ""
+    for q in all {
+        if shown.len() > 0 { shown.push(", ") }
+        if shown.len() > 200 {
+            shown.push("...")
+            break
+        }
+        shown.push(q.name)
+    }
+    p.fact("Kanäle", shown)
+    let tw: u32 = 0
+    let th: u32 = 0
+    let lines: i32 = 1
+    if store == 1 {
+        let (a, b) = (0i32, 0i32)
+        let _ = ExrLib.tiles(c, part, mut tw, mut th, mut a, mut b)
+        if tw == 0 || th == 0 { fail bad("OpenEXR mit ungültiger Kachelgröße") }
+    } else {
+        let _ = ExrLib.lines(c, part, mut lines)
+        th = max32(lines.to_u32(), 1)
+    }
+    let at = p.alloc(w, h, .LinearF32, want)?
+    p.may_alpha = alpha != ABSENT
+    let st = p.stride.to_u32()
+    let job = ExrJob { ctx: c, part, x: box[0], y: box[1], w, h, tw, th, chan: [ABSENT, ABSENT, ABSENT, alpha], to: [0, 0, 0, at + 12], step: [16, 16, 16, 16], line: [st, st, st, st], sx: [1, 1, 1, 1], sy: [1, 1, 1, 1] }
+    let extra: Vec<u8> = []
+    let half = [(w + 1) / 2, (h + 1) / 2]
+    if chroma {
+        // Luminance goes to its final place, the two smaller planes behind each other into `extra`.
+        let (q, r) = (all[ry.to_u64()].sx, all[ry.to_u64()].sy)
+        half = [w / q + 1, h / r + 1]
+        let plane = half[0].to_u64() * half[1].to_u64() * 4
+        extra = kova.sys.zeros(plane * 2)
+        let ea = addr(extra)
+        job.chan = [ry, y, by, alpha]
+        job.to = [ea, at + 4, ea + plane, at + 12]
+        job.step = [4, 16, 4, 16]
+        job.line = [half[0] * 4, st, half[0] * 4, st]
+        job.sx = [q, 1, q, 1]
+        job.sy = [r, 1, r, 1]
+    } else if colour {
+        for i in 0..3u64 {
+            job.chan[i] = rgb[i]
+            job.to[i] = at + i * 4
+        }
+    } else {
+        job.chan[0] = one
+        job.to[0] = at
+    }
+    let across: u32 = if tw > 0 { (w + tw - 1) / tw } else { 1 }
+    let total = across * ((h + th - 1) / th)
+    let bad_ones: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let n = least(least(want.threads, total.to_u64()), 16)
+    let share = (total.to_u64() + n - 1) / most(n, 1)
+    std.tasks.for_n_unordered(n, want.threads) { i =>
+        let a = least(i * share, total.to_u64())
+        let b = least(a + share, total.to_u64())
+        if a < b { let _ = bad_ones.fetch_add(ExrLib.chunks(job, a.to_u32(), b.to_u32()).to_u64(), .Relaxed) }
+    }
+    let failed = bad_ones.load(.Relaxed).to_u32()
+    if failed >= total { fail bad("OpenEXR kann die Bilddaten nicht lesen") }
+    if failed > 0 { p.note("$failed von $total Abschnitten sind beschädigt oder fehlen") }
+
+    let v: Vec<f32> = [0.64, 0.33, 0.3, 0.6, 0.15, 0.06, 0.3127, 0.329]
+    let named = ExrLib.colours(c, part, b"chromaticities\0", mut v) == 0
+    if chroma {
+        let y_row = luminance_weights(v)
+        exr_chroma(at, w, h, p.stride, addr(extra), half[0], half[1], all[ry.to_u64()].sx, all[ry.to_u64()].sy, y_row)
+        kova.sys.hold(extra)
+    } else if !colour { Tone.spread(at, p.stride * h.to_u64() / 4) }
+    if alpha == ABSENT { Tone.solid(at, p.stride * h.to_u64() / 4) } else { Tone.straight(at, p.stride * h.to_u64() / 4) }
+    if named && !same_primaries(v) {
+        recolour(p, matrix_to_709(v))
+        p.space = "linear, eigene Primärfarben"
+    }
+    stretch(mut p, !colour && !chroma && y == ABSENT)
+}
+/// Luminance with colour differences: RY = (R - Y) / Y. The small planes are read without interpolation.
+fn exr_chroma(at: u64, w: u32, h: u32, st: u64, c: u64, cw: u32, ch: u32, sx: u32, sy: u32, k: [f32; 3]) needs { std.Unsafe } {
+    let plane = cw.to_u64() * ch.to_u64() * 4
+    for y in 0..h {
+        for x in 0..w {
+            let o = at + y.to_u64() * st + x.to_u64() * 16
+            let i = ((y / sy).to_u64() * cw.to_u64() + (x / sx).to_u64()) * 4
+            let l = kova.sys.rdf32(o, 4)
+            let r = (kova.sys.rdf32(c, i) + 1.0) * l
+            let b = (kova.sys.rdf32(c, plane + i) + 1.0) * l
+            kova.sys.wrf32(o, 0, r)
+            kova.sys.wrf32(o, 4, (l - r * k[0] - b * k[2]) / k[1])
+            kova.sys.wrf32(o, 8, b)
+        }
+    }
+}
+
+/// Chromaticities as x, y of red, green, blue and white.
+fn same_primaries(v: [f32]) -> bool {
+    let s: [f32; 8] = [0.64, 0.33, 0.3, 0.6, 0.15, 0.06, 0.3127, 0.329]
+    for i in 0..8u64 { if (v[i] - s[i]).abs() > 0.002 { return false } }
+    true
+}
+fn inverse(m: [f32; 9]) -> [f32; 9] {
+    let (a, b, c, d, e, f, g, h, i) = (m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8])
+    let q = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    let k = if q.abs() > 1.0e-12 { 1.0 / q } else { 0.0 }
+    [(e * i - f * h) * k, (c * h - b * i) * k, (b * f - c * e) * k, (f * g - d * i) * k, (a * i - c * g) * k, (c * d - a * f) * k, (d * h - e * g) * k, (b * g - a * h) * k, (a * e - b * d) * k]
+}
+fn product(a: [f32; 9], b: [f32; 9]) -> [f32; 9] {
+    let m: [f32; 9] = [0.0; 9]
+    for r in 0..3u64 { for c in 0..3u64 { m[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[c + 3] + a[r * 3 + 2] * b[c + 6] } }
+    m
+}
+/// RGB with these primaries to XYZ with white at Y = 1.
+fn to_xyz(v: [f32]) -> [f32; 9] {
+    let q: [f32; 9] = [0.0; 9]
+    for i in 0..3u64 {
+        let y = if v[i * 2 + 1].abs() > 1.0e-6 { v[i * 2 + 1] } else { 1.0e-6 }
+        q[i] = v[i * 2] / y
+        q[3 + i] = 1.0
+        q[6 + i] = (1.0 - v[i * 2] - y) / y
+    }
+    let n = inverse(q)
+    let w = white_of(v)
+    for i in 0..3u64 {
+        let s = n[i * 3] * w[0] + n[i * 3 + 1] * w[1] + n[i * 3 + 2] * w[2]
+        for r in 0..3u64 { q[r * 3 + i] *= s }
+    }
+    q
+}
+fn white_of(v: [f32]) -> [f32; 3] {
+    let y = if v[7].abs() > 1.0e-6 { v[7] } else { 1.0e-6 }
+    [v[6] / y, 1.0, (1.0 - v[6] - y) / y]
+}
+fn luminance_weights(v: [f32]) -> [f32; 3] {
+    let m = to_xyz(v)
+    [m[3], m[4], m[5]]
+}
+/// Linear RGB with other primaries to linear BT.709, the white point adapted with Bradford.
+pub fn matrix_to_709(v: [f32]) -> [f32; 9] {
+    let cone: [f32; 9] = [0.8951, 0.2664, - 0.1614, - 0.7502, 1.7135, 0.0367, 0.0389, - 0.0685, 1.0296]
+    let w = white_of(v)
+    let to: [f32; 3] = [0.95045593, 1.0, 1.08905775]
+    let scale: [f32; 9] = [0.0; 9]
+    for i in 0..3u64 {
+        let a = cone[i * 3] * w[0] + cone[i * 3 + 1] * w[1] + cone[i * 3 + 2] * w[2]
+        let b = cone[i * 3] * to[0] + cone[i * 3 + 1] * to[1] + cone[i * 3 + 2] * to[2]
+        scale[i * 4] = if a.abs() > 1.0e-6 { b / a } else { 1.0 }
+    }
+    let adapt = product(inverse(cone), product(scale, cone))
+    let back: [f32; 9] = [3.2404542, - 1.5371385, - 0.4985314, - 0.9692660, 1.8760108, 0.0415560, 0.0556434, - 0.2040259, 1.0572252]
+    product(back, product(adapt, to_xyz(v)))
+}
+test "wide primaries map white to white" {
+    let v: [f32; 8] = [0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.329]
+    let m = matrix_to_709(v)
+    for r in 0..3u64 { assert (m[r * 3] + m[r * 3 + 1] + m[r * 3 + 2] - 1.0).abs() < 0.001 }
+    assert (m[0] - 1.6605).abs() < 0.002
+}

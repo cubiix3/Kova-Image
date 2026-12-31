@@ -1,0 +1,202 @@
+namespace kova.worker
+
+pub layer Services = { kova.sys.Raw, kova.codec.Codecs, kova.image.Kern, kova.image.Cms, std.tasks.Tasks, kova.media.Media }
+
+/// Lowers this process to low integrity. It can still read files, but no longer write to the user's profile.
+fn drop_rights() needs { kova.sys.Raw } {
+    let token: u64 = 0
+    if kova.sys.Win.open_token(kova.sys.Win.current_process(), 0x80, mut token) == 0 { return }
+    let sid: u64 = 0
+    if kova.sys.Win.convert_sid(kova.sys.wide("S-1-16-4096"), mut sid) != 0 {
+        let label = kova.sys.zeros(16)
+        label.put_u64_le(0, sid)
+        label.put_u32_le(8, 0x20)
+        let _ = kova.sys.Win.set_token(token, 25, label, 28)
+    }
+    let _ = kova.sys.Win.close(token)
+}
+
+/// `args`: --worker or --player, SECTION EV_REQ EV_REP EV_ACK PARENT
+pub fn run(args: [str], threads: u64) needs { Services } {
+    let h: Vec<u64> = []
+    for i in 1..args.len() { h.push(std.num.parse_u64(args[i]) ?? 0) }
+    if h.len() < 5 { return }
+    let base = kova.sys.Win.map_view(h[0], 6, 0, 0, 0)
+    if base == 0 || kova.sys.rd32(base, 0) != kova.ipc.MAGIC { return }
+    if args[0] == "--worker" { drop_rights() }
+    let _ = kova.sys.Win.co_init(0, 0)
+    let port = kova.ipc.Port { base, ev_req: h[1], ev_rep: h[2], ev_ack: h[3], parent: h[4] }
+    while true {
+        if port.next(0xFFFF_FFFF) is .Some(m) {
+            let r = kova.ipc.In { b: m.clone() }
+            let kind = r.u()
+            let stamp = r.u()
+            match kind {
+                1 | 2 => view(port, kind, stamp, mut r, threads)
+                kova.ipc.PLAY => kova.media.play(port, m)
+                3 => scan(port, stamp, r.s(), r.u())
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The first `max` bytes of a file. Large files are allowed; the pixel budget is what bounds memory.
+pub fn read_some(path: str, max: u64) -> Vec<u8> needs { kova.sys.Raw } fails { kova.codec.DecodeError } {
+    let f = kova.sys.Win.create_file(kova.sys.long_path(path), 0x8000_0000, 7, 0, 3, 0x0800_0000, 0)
+    if f == 0xFFFF_FFFF_FFFF_FFFF { fail io(kova.sys.Win.last_error()) }
+    defer close_file(f)
+    let n: i64 = 0
+    if kova.sys.Win.file_size(f, mut n) == 0 { fail io(kova.sys.Win.last_error()) }
+    if n == 0 { fail kova.codec.DecodeError { kind: .Damaged, what: "Die Datei ist leer" } }
+    let len = n.to_u64()
+    if len > max && max < 1_000_000 { len = max }
+    if len > max { fail kova.codec.DecodeError { kind: .Limit, what: "Die Datei ist mit ${len / 1_048_576} MB zu groß für ein Bild" } }
+    let v = kova.sys.zeros(len)
+    let at = kova.sys.Win.addr8(v, 0, 0)
+    let done: u64 = 0
+    while done < len {
+        let got: u32 = 0
+        let ask = if len - done > 0x1000_0000 { 0x1000_0000u64 } else { len - done }
+        if kova.sys.Win.read_file(f, at + done, ask.to_u32(), mut got, 0) == 0 { fail io(kova.sys.Win.last_error()) }
+        if got == 0 { break }
+        done += got.to_u64()
+    }
+    v
+}
+fn close_file(f: u64) needs { kova.sys.Win } { let _ = kova.sys.Win.close(f) }
+fn io(code: u32) -> kova.codec.DecodeError {
+    let what = match code {
+        2 | 3 => "Die Datei wurde nicht gefunden"
+        5 => "Der Zugriff auf die Datei wurde verweigert"
+        32 => "Ein anderes Programm hat die Datei gesperrt"
+        21 | 1167 => "Das Laufwerk ist nicht bereit"
+        53 | 59 | 64 | 67 => "Der Netzwerkpfad ist nicht erreichbar"
+        _ => "Windows konnte die Datei nicht lesen (Fehler $code)"
+    }
+    kova.codec.DecodeError { kind: .Io, what }
+}
+
+fn view(port: kova.ipc.Port, kind: u32, stamp: u32, mut r: kova.ipc.In, threads: u64) needs { Services } {
+    let t0 = kova.sys.now_us()
+    let want = kova.codec.Want { path: r.s(), side: r.u(), page: r.u(), mip: r.u(), face: r.u(), develop: r.u(), budget: r.q(), icc: r.u() != 0, live: port.base + 4, stamp, threads }
+    let screen = r.s()
+    if screen.len() > 0 { want.screen = read_some(screen, 16_000_000) ?? [] }
+    let p = kova.codec.Picture {}
+    let kind_of = ""
+    try {
+        // Videos are never read as a whole.
+        let first = kova.codec.detect(read_some(want.path, 65536)?, want.path)
+        if first is .Video | .Audio {
+            let o = kova.ipc.Out {}
+            o.u(kova.ipc.MEDIA)
+            o.u(stamp)
+            o.u(if first is .Video { 1 } else { 2 })
+            let _ = port.reply(o.b)
+            return
+        }
+        let d = read_some(want.path, 4_000_000_000)?
+        let t1 = kova.sys.now_us()
+        let k = kova.codec.detect(d, want.path)
+        kind_of = kova.codec.kind_name(k)
+        // A large photo first shows a quick reduced decode.
+        if kind == kova.ipc.VIEW && want.side > 0 {
+            let q = kova.codec.Picture {}
+            let full = kova.codec.Want { side: 0, path: want.path.clone(), screen: want.screen.clone(), ..want }
+            if k is .Jpeg && d.len() > 1_500_000 {
+                kova.codec.open(d, want, mut q)?
+                if q.reduced {
+                    kova.image.finish(mut q, want)?
+                    send(port, stamp, q, t1 - t0, t1)
+                } else {
+                    p = move q
+                }
+            }
+            if want.stale() { return }
+            if p.w == 0 {
+                let r = try kova.codec.open(d, full, mut p)
+                if r is .Err(e) {
+                    if !(k is .Jpeg && e.kind is .Limit) { fail kova.codec.DecodeError { kind: e.kind, what: e.what.clone() } }
+                    p.drop_pixels()
+                    p = kova.codec.Picture {}
+                    kova.codec.open(d, want, mut p)?
+                    p.reduced = false
+                    p.note("Das Bild ist größer als der freie Speicher und wird verkleinert gezeigt")
+                }
+            }
+        } else {
+            kova.codec.open(d, want, mut p)?
+        }
+        kova.image.finish(mut p, want)?
+        if kind == kova.ipc.THUMB { shrink(mut p, want.side)? }
+        send(port, stamp, p, t1 - t0, t1)
+    } catch {
+        e => {
+            p.drop_pixels()
+            let o = kova.ipc.Out {}
+            o.u(kova.ipc.FAILED)
+            o.u(stamp)
+            o.u(match e.kind { .Unknown => 0, .Variant => 1, .Damaged => 2, .Limit => 3, .Decoder => 4, .Cancelled => 5, .Io => 6 })
+            o.s(e.what)
+            o.s(kind_of)
+            o.s(p.decoder)
+            o.u(p.notes.len().to_u32())
+            for n in p.notes { o.s(n) }
+            let _ = port.reply(o.b)
+        }
+    }
+}
+
+/// Keeps only the level a thumbnail needs, in a section of its own.
+fn shrink(mut p: kova.codec.Picture, side: u32) needs { Services } fails { kova.codec.DecodeError } {
+    let at = p.bits
+    let w = p.w
+    let h = p.h
+    while (w > 256 || h > 256) && (if w > h { w } else { h }) >= side * 2 {
+        at += w.to_u64() * h.to_u64() * 4
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+    }
+    if at == p.bits { return }
+    let old = p.section
+    let view_at = p.bits
+    p.section_for(w, h, 0x1000_0000)?
+    let _ = kova.sys.Win.memcpy(p.bits, at, w.to_u64() * h.to_u64() * 4)
+    let _ = kova.sys.Win.unmap_view(view_at)
+    let _ = kova.sys.Win.close(old)
+    p.buf = p.bits
+}
+
+fn send(port: kova.ipc.Port, stamp: u32, p: kova.codec.Picture, read_us: u64, from: u64) needs { Services } {
+    let _ = kova.sys.Win.unmap_view(p.bits)
+    let o = kova.ipc.Out {}
+    o.u(kova.ipc.PICTURE)
+    o.u(stamp)
+    o.q(p.section)
+    o.q(p.bytes)
+    for v in [p.w, p.h, p.src_w, p.src_h, if p.opaque { 1 } else { 0 }, if p.reduced { 1 } else { 0 }, p.pages, p.frames, p.depth, p.orient] { o.u(v) }
+    o.f(read_us.to_f64() / 1000.0)
+    o.f((kova.sys.now_us() - from).to_f64() / 1000.0)
+    o.s(p.decoder)
+    o.s(p.format)
+    o.s(p.variant)
+    o.s(p.space)
+    o.s(p.page_word)
+    if p.texture is .Some(t) {
+        o.u(1)
+        o.s(t.layout)
+        for v in [t.dxgi, t.mips, t.faces, t.layers, t.depth] { o.u(v) }
+        o.s(t.alpha)
+        o.q(t.bytes)
+    } else {
+        o.u(0)
+    }
+    o.u(p.info.len().to_u32())
+    for (k, v) in p.info {
+        o.s(k)
+        o.s(v)
+    }
+    o.u(p.notes.len().to_u32())
+    for n in p.notes { o.s(n) }
+    if !port.reply(o.b) { let _ = kova.sys.Win.close(p.section) }
+}

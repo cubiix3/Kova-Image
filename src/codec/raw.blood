@@ -1,0 +1,165 @@
+namespace kova.codec
+
+pub extern service RawLib {
+    fn new(flags: u32) -> u64 = "libraw_init"
+    fn close(r: u64) = "libraw_close"
+    fn open(r: u64, d: u64, n: u64) -> i32 = "libraw_open_buffer"
+    fn thumb(r: u64, i: i32) -> i32 = "libraw_unpack_thumb_ex"
+    fn unpack(r: u64) -> i32 = "libraw_unpack"
+    fn process(r: u64) -> i32 = "libraw_dcraw_process"
+    fn result(r: u64, mut e: i32) -> u64 = "libraw_dcraw_make_mem_image"
+    fn drop_result(p: u64) = "libraw_dcraw_clear_mem"
+    fn text(e: i32) -> u64 = "libraw_strerror"
+}
+// libraw_data_t of LibRaw 0.22 on 64 bit.
+const RAW_SIZES: u64 = 8
+const RAW_CAMERA: u64 = 192
+const RAW_LENS: u64 = 632
+const RAW_PARAMS: u64 = 5232
+const RAW_SHOT: u64 = 192680
+const RAW_THUMB: u64 = 193480
+const RAW_THUMBS: u64 = 193504
+
+fn raw_check(rc: i32) needs { kova.sys.Raw, RawLib } fails { DecodeError } {
+    if rc == 0 { return }
+    let text = "LibRaw: ${kova.sys.cstr_at(RawLib.text(rc), 100)}"
+    // -2: unsupported file, -100007 and -100012: memory and size
+    fail match rc { - 2 => variant(text), - 100007 | - 100012 => DecodeError { kind: .Limit, what: text }, _ => bad(text) }
+}
+
+pub fn raw(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, RawLib, Turbo, Px, std.tasks.Tasks } fails { DecodeError } {
+    let r = RawLib.new(0)
+    if r == 0 { fail DecodeError { kind: .Decoder, what: "LibRaw lässt sich nicht starten" } }
+    defer RawLib.close(r)
+    defer kova.sys.hold(d)
+    raw_check(RawLib.open(r, addr(d), d.len()))?
+    let full_w = kova.sys.rd16(r + RAW_SIZES, 14).to_u32()
+    let full_h = kova.sys.rd16(r + RAW_SIZES, 12).to_u32()
+    let small: Option<Picture> = .None
+    if want.develop == 0 {
+        let q = Picture {}
+        let good = true
+        raw_preview(r, want, mut q) catch { e => {
+            q.drop_pixels()
+            if e.kind is .Limit { fail e }
+            good = false
+        } }
+        if good {
+            if max32(q.src_w, q.src_h) >= 1000 || max32(q.src_w, q.src_h) >= max32(full_w, full_h) / 2 { p = q } else { small = .Some(q) }
+        }
+    }
+    if p.buf == 0 {
+        raw_develop(r, want, mut p) catch { e => {
+            let .Some(q) = small else { fail e }
+            p.drop_pixels()
+            p = q
+            small = .None
+            p.note("Die Rohdaten lassen sich nicht entwickeln (${e.what}), gezeigt wird die kleine Vorschau")
+        } }
+    }
+    if small is .Some(q) { q.drop_pixels() }
+    p.format = "Kamera-RAW"
+    if full_w > 0 { p.fact("Rohdaten", "$full_w x $full_h") }
+    if p.exif.len() == 0 { p.exif = exif_of_tiff(d) }
+    if p.exif.len() == 0 { raw_facts(r, mut p) }
+}
+
+/// The largest picture the camera stored next to the sensor data.
+fn raw_preview(r: u64, want: Want, mut p: Picture) needs { kova.sys.Raw, RawLib, Turbo, Px, std.tasks.Tasks } fails { DecodeError } {
+    let n = min32(kova.sys.rd32(r + RAW_THUMBS, 0), 8)
+    let order: Vec<(u64, i32)> = []
+    for i in 0..n {
+        let e = r + RAW_THUMBS + 8 + i.to_u64() * 32
+        order.push((kova.sys.rd16(e, 4).to_u64() * kova.sys.rd16(e, 6).to_u64() * 65536 + kova.sys.rd32(e, 12).to_u64() / 65536, i.to_i32()))
+    }
+    if order.len() == 0 { fail variant("Die RAW-Datei enthält keine Vorschau") }
+    order.sort_by { a, b => b.0.cmp(a.0) }
+    let last: Option<DecodeError> = .None
+    for (_, i) in order {
+        if RawLib.thumb(r, i) != 0 { continue }
+        let t = r + RAW_THUMB
+        let kind = kova.sys.rd32(t, 0)
+        let size = kova.sys.rd32(t, 8).to_u64()
+        let at = kova.sys.rd64(t, 16)
+        if at == 0 || size == 0 { continue }
+        if kind == 1 {
+            jpeg(kova.sys.bytes_at(at, size), want, mut p) catch { e => {
+                p.drop_pixels()
+                p = Picture {}
+                last = .Some(e)
+                continue
+            } }
+            p.variant = "Vorschau der Kamera, JPEG"
+        } else if kind == 2 {
+            let w = kova.sys.rd16(t, 4).to_u32()
+            let h = kova.sys.rd16(t, 6).to_u32()
+            let c = max32(kova.sys.rd32(t, 12), 1)
+            if size < w.to_u64() * h.to_u64() * c.to_u64() { continue }
+            let _ = p.alloc(w, h, .Bgra8, want)?
+            paint(p.buf, p.stride, at, size, [], plain(w, h, c, .U8, false, 255.0, 4), want.threads)
+            p.variant = "Vorschau der Kamera, Bitmap"
+        } else { continue }
+        p.decoder = "LibRaw/libjpeg-turbo"
+        let turn = kova.sys.rd16(r + RAW_THUMBS + 8 + i.to_u64() * 32, 8).to_u32()
+        p.orient = match (if turn == 0 || turn > 7 { kova.sys.rd32(r + RAW_SIZES, 32) } else { turn }) { 3 => 3, 5 => 8, 6 => 6, _ => 1 }
+        return
+    }
+    if last is .Some(e) { fail e.clone() }
+    fail variant("Die Vorschau der RAW-Datei hat ein unbekanntes Format")
+}
+
+fn raw_develop(r: u64, want: Want, mut p: Picture) needs { kova.sys.Raw, RawLib, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "LibRaw"
+    let w = kova.sys.rd16(r + RAW_SIZES, 6).to_u32()
+    let h = kova.sys.rd16(r + RAW_SIZES, 4).to_u32()
+    if pyramid_bytes(w, h) > want.budget { fail DecodeError { kind: .Limit, what: "Das Bild mit $w x $h Bildpunkten ist zu groß" } }
+    let half = want.side > 0 && max32(w, h) / 2 >= want.side
+    let q = r + RAW_PARAMS
+    kova.sys.wr32(q, 136, if half { 1 } else { 0 })
+    kova.sys.wr32(q, 152, 1)
+    kova.sys.wr32(q, 160, 1)
+    // The exact sRGB curve; the default is the one of BT.709.
+    kova.sys.wrf64(q, 64, 1.0 / 2.4)
+    kova.sys.wrf64(q, 72, 12.92)
+    kova.sys.wr32(q, 200, 16)
+    // The quick interpolation when nobody asked for a development, the careful one otherwise.
+    kova.sys.wr32(q, 216, if want.develop == 1 { 3 } else { 2 })
+    raw_check(RawLib.unpack(r))?
+    if want.stale() { fail DecodeError { kind: .Cancelled, what: "Abgebrochen" } }
+    raw_check(RawLib.process(r))?
+    let rc: i32 = 0
+    let m = RawLib.result(r, mut rc)
+    raw_check(rc)?
+    if m == 0 { fail bad("LibRaw lieferte kein Bild") }
+    defer RawLib.drop_result(m)
+    let mh = kova.sys.rd16(m, 4).to_u32()
+    let mw = kova.sys.rd16(m, 6).to_u32()
+    let c = kova.sys.rd16(m, 8).to_u32()
+    let bits = kova.sys.rd16(m, 10).to_u32()
+    if !(bits == 8 || bits == 16) || c == 0 || c > 4 { fail bad("LibRaw lieferte ein unbekanntes Format") }
+    let _ = p.alloc(mw, mh, .Rgba16, want)?
+    let row = if bits == 16 { plain(mw, mh, c, .U16, false, 65535.0, 8) } else { plain(mw, mh, c, .U8, false, 255.0, 8) }
+    paint(p.buf, p.stride, m + 16, kova.sys.rd32(m, 12).to_u64(), [], row, want.threads)
+    p.reduced = half
+    p.depth = 16
+    p.space = "sRGB"
+    p.variant = "Entwickelt, Weißabgleich der Kamera"
+}
+
+/// Camera facts for files whose EXIF block is not a TIFF directory.
+fn raw_facts(r: u64, mut p: Picture) needs { kova.sys.Raw } {
+    let make = kova.sys.cstr_at(r + RAW_CAMERA + 4, 64)
+    let model = kova.sys.cstr_at(r + RAW_CAMERA + 68, 64)
+    if model.len() > 0 { p.fact("Modell", if model.starts_with(make) { model } else { "$make $model" }) }
+    let lens = kova.sys.cstr_at(r + RAW_LENS + 148, 128)
+    if lens.len() > 0 { p.fact("Objektiv", lens) }
+    let s = r + RAW_SHOT
+    let focal = kova.sys.rdf32(s, 12)
+    if focal > 0.0 { p.fact("Brennweite", "${short_number(focal.to_f64(), 1, ",")} mm") }
+    let stop = kova.sys.rdf32(s, 8)
+    if stop > 0.0 { p.fact("Blende", "ƒ/${short_number(stop.to_f64(), 1, ".")}") }
+    let time = kova.sys.rdf32(s, 4)
+    if time > 0.0 { p.fact("Belichtung", exposure(time.to_f64())) }
+    let iso = kova.sys.rdf32(s, 0)
+    if iso > 0.0 { p.fact("ISO", "${iso.to_u32()}") }
+}

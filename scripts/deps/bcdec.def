@@ -1,0 +1,12 @@
+LIBRARY bcdec
+EXPORTS
+    bcdec_bc1
+    bcdec_bc2
+    bcdec_bc3
+    bcdec_bc4
+    bcdec_bc4_float
+    bcdec_bc5
+    bcdec_bc5_float
+    bcdec_bc6h_float
+    bcdec_bc6h_half
+    bcdec_bc7

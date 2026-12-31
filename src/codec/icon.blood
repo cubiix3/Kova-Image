@@ -1,0 +1,174 @@
+namespace kova.codec
+
+@derive(Copy)
+struct Icon { at: u64, n: u64, w: u32, h: u32, bits: u32, i: u64 }
+
+fn png_at(d: [u8], at: u64) -> bool { u8at(d, at) == 0x89 && tag(d, at + 1, "PNG") }
+
+/// ICO and CUR. Page 1 is the largest image with the most colours, the others follow by size.
+pub fn ico(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Px, Pngs, Cicp, std.tasks.Tasks } fails { DecodeError } {
+    let cur = le16(d, 2) == 2
+    p.format = if cur { "CUR" } else { "ICO" }
+    let all: Vec<Icon> = []
+    for i in 0..least(le16(d, 4).to_u64(), 1024) {
+        let e = 6 + i * 16
+        let at = le32(d, e + 12).to_u64()
+        let n = le32(d, e + 8).to_u64()
+        if at + 16 > d.len() { continue }
+        let c = if png_at(d, at) {
+            let ct = u8at(d, at + 25)
+            let ch: u32 = match ct { 2 => 3, 4 => 2, 6 => 4, _ => 1 }
+            Icon { at, n, w: be32(d, at + 16), h: be32(d, at + 20), bits: u8at(d, at + 24) * ch, i }
+        } else {
+            let old = le32(d, at) == 12
+            Icon { at, n, w: if old { le16(d, at + 4) } else { le32(d, at + 4) }, h: (if old { le16(d, at + 6) } else { le32(d, at + 8) }) / 2, bits: if old { le16(d, at + 10) } else { le16(d, at + 14) }, i }
+        }
+        if c.w > 0 && c.h > 0 && c.w < 65536 && c.h < 65536 { all.push(c) }
+    }
+    if all.len() == 0 { fail bad("Die Datei enthält kein lesbares Symbolbild") }
+    all.sort_by { a, b => if a.w * a.h != b.w * b.h { (b.w * b.h).cmp(a.w * a.h) } else if a.bits != b.bits { b.bits.cmp(a.bits) } else { a.i.cmp(b.i) } }
+    let pages = all.len().to_u32()
+    let c = all[min32(want.page, pages - 1).to_u64()]
+    if png_at(d, c.at) {
+        png(clip(d, c.at, if c.n > 8 { c.n } else { d.len() }), want, mut p)?
+        p.variant = "PNG, ${p.variant}"
+        p.format = if cur { "CUR" } else { "ICO" }
+    } else { icon_dib(clip(d, c.at, d.len()), want, mut p)? }
+    p.pages = pages
+    p.page_word = "Symbol"
+    if cur { p.fact("Klickpunkt", "${le16(d, 6 + c.i * 16 + 4)}, ${le16(d, 6 + c.i * 16 + 6)}") }
+}
+/// A bitmap of double height: colours first, then one bit per pixel that cuts the shape out.
+fn icon_dib(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "Kova BMP"
+    let b = dib(d, 0)?
+    b.h /= 2
+    if b.h == 0 { fail bad("Das Symbolbild hat keine Fläche") }
+    let pal = if b.bits <= 8 { bmp_palette(d, b, 0) } else { [] }
+    let at = b.after + pal.len() * (if b.old { 3 } else { 4 })
+    let st = row_bytes(b.w, b.bits)
+    let mask = at + st.saturating_mul(b.h.to_u64())
+    let body = clip(d, at, d.len())
+    let deep = b.bits == 32
+    let used = deep && !unused_alpha(body, st, b, 0xFF00_0000)
+    if deep && used { b.m = [0xFF0000, 0xFF00, 0xFF, 0xFF00_0000] }
+    if deep && used { b.comp = 3 }
+    bmp_pixels(clip(body, 0, st.saturating_mul(b.h.to_u64())), b, pal, want, mut p)?
+    p.variant = "${b.bits} Bit${if used { " mit Alpha" } else { " mit Maske" }}"
+    p.may_alpha = true
+    if used { return }
+    let line = row_bytes(b.w, 1)
+    if mask >= d.len() { return }
+    for y in 0..b.h.to_u64() {
+        for x in 0..b.w.to_u64() {
+            let bit = (u8at(d, mask + (b.h.to_u64() - 1 - y) * line + x / 8) >> (7 - x % 8).to_u32()) & 1
+            if bit == 1 { kova.sys.wr32(p.buf, (y * b.w.to_u64() + x) * 4, 0) }
+        }
+    }
+}
+/// An animated cursor: its first frame is an ordinary icon file.
+pub fn ani(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Px, Pngs, Cicp, std.tasks.Tasks } fails { DecodeError } {
+    let .Some(at) = seek(d, 0, d.len(), "icon") else { fail bad("Der animierte Mauszeiger enthält kein Bild") }
+    ico(clip(d, at + 8, le32(d, at + 4).to_u64()), want, mut p)?
+    p.format = "ANI"
+    if seek(d, 0, d.len(), "anih") is .Some(h) { p.fact("Einzelbilder", "${le32(d, h + 12)}") }
+}
+
+/// Sizes of the icon types that hold PNG, JPEG 2000 or packed ARGB.
+fn icns_side(t: str) -> u32 {
+    match t {
+        "ic04" | "icp4" | "is32" | "ics#" => 16
+        "ic05" | "ic11" | "icp5" | "il32" | "ICN#" => 32
+        "icp6" | "ic12" => 64
+        "ih32" | "ich#" => 48
+        "ic07" | "it32" => 128
+        "ic08" | "ic13" => 256
+        "ic09" | "ic14" => 512
+        "ic10" => 1024
+        "icsb" => 18
+        "icsB" | "sb24" => 36
+        "SB24" => 48
+        _ => 0
+    }
+}
+pub fn icns(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Px, Pngs, Cicp, Opj, std.tasks.Tasks } fails { DecodeError } {
+    p.format = "ICNS"
+    let all: Vec<Icon> = []
+    let i: u64 = 8
+    while i + 8 <= d.len() {
+        let n = be32(d, i + 4).to_u64()
+        if n < 8 { break }
+        let t = std.text.from_utf8_lossy(clip(d, i, 4))
+        let side = icns_side(t)
+        if side > 0 && n > 8 { all.push(Icon { at: i + 8, n: n - 8, w: side, h: side, bits: if t.ends_with("#") { 1 } else { 32 }, i }) }
+        i += n
+    }
+    if all.len() == 0 { fail bad("Die Datei enthält kein lesbares Symbolbild") }
+    all.sort_by { a, b => if a.w != b.w { b.w.cmp(a.w) } else if a.bits != b.bits { b.bits.cmp(a.bits) } else { a.i.cmp(b.i) } }
+    let pages = all.len().to_u32()
+    let c = all[min32(want.page, pages - 1).to_u64()]
+    let s = clip(d, c.at, c.n)
+    let t = std.text.from_utf8_lossy(clip(d, c.i, 4))
+    if png_at(s, 0) { png(s, want, mut p)? } else if be32(s, 0) == 12 || be32(s, 0) == 0xFF4F_FF51 { jp2(s, want, mut p)? } else {
+        p.decoder = "Kova ICNS"
+        let _ = p.alloc(c.w, c.w, .Bgra8, want)?
+        let n = (c.w * c.w).to_u64()
+        p.may_alpha = true
+        let r = Rows { op: .Bytes, w: c.w, h: c.w, st: (c.w * 4).to_u64(), a: [1, 2, 3, 0] }
+        if c.bits == 1 {
+            let flat = Vec.with_capacity<u8>(n * 4)
+            for q in 0..n {
+                let bit = (u8at(s, q / 8) >> (7 - q % 8).to_u32()) & 1
+                let m = (u8at(s, n / 8 + q / 8) >> (7 - q % 8).to_u32()) & 1
+                flat.push((m * 255).to_u8())
+                for _ in 0..3 { flat.push(if bit == 1 { 0 } else { 255 }) }
+            }
+            p.fill(flat, [], r, want)
+            p.variant = "$t, 1 Bit"
+        } else {
+            let argb = tag(s, 0, "ARGB")
+            let from: u64 = if argb || t.eq("it32") { 4 } else { 0 }
+            let ch: u64 = if argb { 4 } else { 3 }
+            let flat = icns_unpack(clip(s, from, s.len()), n * ch)
+            let mask = if argb { [] } else { icns_mask(d, t) }
+            let wide = Vec.with_capacity<u8>(n * 4)
+            for q in 0..n {
+                wide.push(if argb { u8at(flat, q).to_u8() } else if mask.len() > 0 { u8at(mask, q).to_u8() } else { 255 })
+                for k in 0..3u64 { wide.push(u8at(flat, (k + ch - 3) * n + q).to_u8()) }
+            }
+            p.fill(wide, [], r, want)
+            p.variant = "$t, ${if argb { "ARGB" } else { "24 Bit mit Maske" }}"
+        }
+    }
+    p.format = "ICNS"
+    p.pages = pages
+    p.page_word = "Symbol"
+}
+fn icns_mask(d: [u8], t: str) -> [u8] {
+    let m = match t { "is32" => "s8mk", "il32" => "l8mk", "ih32" => "h8mk", _ => "t8mk" }
+    let i: u64 = 8
+    while i + 8 <= d.len() {
+        let n = be32(d, i + 4).to_u64()
+        if n < 8 { break }
+        if tag(d, i, m) { return clip(d, i + 8, n - 8) }
+        i += n
+    }
+    []
+}
+fn icns_unpack(s: [u8], n: u64) -> Vec<u8> {
+    if s.len() >= n { return copy_of(clip(s, 0, n)) }
+    let o = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < s.len() && o.len() < n {
+        let c = s[i].to_u64()
+        i += 1
+        if c < 128 {
+            o.push_bytes(clip(s, i, c + 1))
+            i += c + 1
+        } else {
+            for _ in 0..c - 125 { o.push(u8at(s, i).to_u8()) }
+            i += 1
+        }
+    }
+    o
+}

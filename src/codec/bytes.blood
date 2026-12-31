@@ -1,0 +1,49 @@
+namespace kova.codec
+
+/// Reads that answer 0 past the end, so header parsers can check one length instead of every field.
+@inline pub fn u8at(d: [u8], i: u64) -> u32 { if i < d.len() { d[i].to_u32() } else { 0 } }
+@inline pub fn le16(d: [u8], i: u64) -> u32 { u8at(d, i) | (u8at(d, i + 1) << 8) }
+@inline pub fn be16(d: [u8], i: u64) -> u32 { (u8at(d, i) << 8) | u8at(d, i + 1) }
+@inline pub fn le32(d: [u8], i: u64) -> u32 { le16(d, i) | (le16(d, i + 2) << 16) }
+@inline pub fn be32(d: [u8], i: u64) -> u32 { (be16(d, i) << 16) | be16(d, i + 2) }
+pub fn le64(d: [u8], i: u64) -> u64 { le32(d, i).to_u64() | (le32(d, i + 4).to_u64() << 32) }
+pub fn be64(d: [u8], i: u64) -> u64 { (be32(d, i).to_u64() << 32) | be32(d, i + 4).to_u64() }
+pub fn u16of(d: [u8], i: u64, big: bool) -> u32 { if big { be16(d, i) } else { le16(d, i) } }
+pub fn u32of(d: [u8], i: u64, big: bool) -> u32 { if big { be32(d, i) } else { le32(d, i) } }
+pub fn f32of(d: [u8], i: u64, big: bool) -> f32 { std.f32.from_bits(u32of(d, i, big)) }
+
+/// True when `m` stands at `i`. `?` in the pattern matches any byte.
+pub fn tag(d: [u8], i: u64, m: str) -> bool {
+    let b = std.bytes.of_str(m)
+    if i + b.len() > d.len() { return false }
+    for k in 0..b.len() { if b[k] != '?' && d[i + k] != b[k] { return false } }
+    true
+}
+pub fn clip(d: [u8], from: u64, n: u64) -> [u8] {
+    let a = if from < d.len() { from } else { d.len() }
+    let b = if n < d.len() - a { a + n } else { d.len() }
+    d[a..b]
+}
+pub fn copy_of(d: [u8]) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(d.len())
+    v.push_bytes(d)
+    v
+}
+/// A copy with the byte order of every `z` wide word turned round.
+pub fn swapped(d: [u8], z: u64) -> Vec<u8> {
+    let v = copy_of(d)
+    for i in 0..v.len() / z { for k in 0..z / 2 { v.swap(i * z + k, (i + 1) * z - 1 - k) } }
+    v
+}
+/// First position of `m` in `d[from..to]`.
+pub fn seek(d: [u8], from: u64, to: u64, m: str) -> Option<u64> {
+    let end = if to < d.len() { to } else { d.len() }
+    if from >= end { return .None }
+    let at = std.bytes.find(d, from, end, std.bytes.of_str(m))
+    if at < end { .Some(at) } else { .None }
+}
+
+@inline pub fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+@inline pub fn most(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+@inline pub fn min32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+@inline pub fn max32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }

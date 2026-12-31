@@ -1,0 +1,58 @@
+{
+ "label": "A 0.3.0",
+ "view": "full",
+ "exe_bytes": 23543296,
+ "window_visible_ms": {
+  "n": 8,
+  "median": 171.72,
+  "p95": 177.87,
+  "p99": 177.87,
+  "max": 177.87
+ },
+ "first_image_ms": {
+  "n": 8,
+  "median": 262.93,
+  "p95": 274.1,
+  "p99": 274.1,
+  "max": 274.1
+ },
+ "after_start": {
+  "processes": 1,
+  "threads": 16,
+  "handles": 390,
+  "gdi": 25,
+  "working_set": 127217664,
+  "private": 182263808,
+  "cpu_ms": 218.75
+ },
+ "idle_cpu_percent_one_core": 0.781,
+ "graphics_idle": {
+  "dedicated_mb": 85,
+  "shared_mb": 27,
+  "engine_percent": 0.0
+ },
+ "next_image_ms": {
+  "n": 23,
+  "median": 18.96,
+  "p95": 24.22,
+  "p99": 24.45,
+  "max": 24.45
+ },
+ "previous_image_ms": {
+  "n": 22,
+  "median": 18.49,
+  "p95": 29.27,
+  "p99": 29.37,
+  "max": 29.37
+ },
+ "burst_22_next_ms": 20.5,
+ "after_all": {
+  "processes": 1,
+  "threads": 16,
+  "handles": 390,
+  "gdi": 25,
+  "working_set": 318476288,
+  "private": 373633024,
+  "cpu_ms": 750.0
+ }
+}

@@ -1,0 +1,170 @@
+namespace kova.media
+
+/// FFmpeg 9: avformat 63, avcodec 63, avutil 61, swscale 10, swresample 7.
+/// `check_versions` refuses other majors, because the field offsets below belong to these.
+pub shareable extern service Ff {
+    fn util_version() -> u32 = "avutil_version"
+    fn codec_version() -> u32 = "avcodec_version"
+    fn format_version() -> u32 = "avformat_version"
+    fn log_level(v: i32) = "av_log_set_level"
+    fn max_alloc(n: u64) = "av_max_alloc"
+    fn malloc(n: u64) -> u64 = "av_malloc"
+    fn freep(p: u64) = "av_freep"
+    fn dict_set(mut d: u64, @ptr k: [u8], @ptr v: [u8], flags: i32) -> i32 = "av_dict_set"
+    fn dict_get(d: u64, @ptr k: [u8], prev: u64, flags: i32) -> u64 = "av_dict_get"
+    fn dict_free(mut d: u64) = "av_dict_free"
+    fn strerror(e: i32, @ptr mut out: [u8], n: u64) -> i32 = "av_strerror"
+    fn pix_desc(f: i32) -> u64 = "av_pix_fmt_desc_get"
+    fn unref(mut b: u64) = "av_buffer_unref"
+    fn buffer_ref(b: u64) -> u64 = "av_buffer_ref"
+    fn hw_create(mut out: u64, kind: i32, device: u64, opts: u64, flags: i32) -> i32 = "av_hwdevice_ctx_create"
+    fn hw_download(dst: u64, src: u64, flags: i32) -> i32 = "av_hwframe_transfer_data"
+    // avformat
+    fn alloc_format() -> u64 = "avformat_alloc_context"
+    fn alloc_io(buf: u64, n: i32, write: i32, opaque: u64, rd: u64, wr: u64, sk: u64) -> u64 = "avio_alloc_context"
+    fn free_io(mut io: u64) = "avio_context_free"
+    fn open(mut f: u64, url: u64, input: u64, mut opts: u64) -> i32 = "avformat_open_input"
+    fn close(mut f: u64) = "avformat_close_input"
+    fn find_info(f: u64, opts: u64) -> i32 = "avformat_find_stream_info"
+    fn best(f: u64, kind: i32, want: i32, related: i32, dec: u64, flags: i32) -> i32 = "av_find_best_stream"
+    fn read(f: u64, p: u64) -> i32 = "av_read_frame"
+    fn seek(f: u64, stream: i32, lo: i64, ts: i64, hi: i64, flags: i32) -> i32 = "avformat_seek_file"
+    // avcodec
+    fn packet() -> u64 = "av_packet_alloc"
+    fn packet_free(mut p: u64) = "av_packet_free"
+    fn find_decoder(id: u32) -> u64 = "avcodec_find_decoder"
+    fn hw_config(c: u64, i: i32) -> u64 = "avcodec_get_hw_config"
+    fn codec_name(id: u32) -> u64 = "avcodec_get_name"
+    fn alloc_codec(c: u64) -> u64 = "avcodec_alloc_context3"
+    fn free_codec(mut c: u64) = "avcodec_free_context"
+    fn parameters(c: u64, par: u64) -> i32 = "avcodec_parameters_to_context"
+    fn open_codec(c: u64, codec: u64, opts: u64) -> i32 = "avcodec_open2"
+    fn flush(c: u64) = "avcodec_flush_buffers"
+    fn send(c: u64, p: u64) -> i32 = "avcodec_send_packet"
+    fn receive(c: u64, f: u64) -> i32 = "avcodec_receive_frame"
+    fn default_format(c: u64, list: u64) -> i32 = "avcodec_default_get_format"
+    // frames
+    fn frame() -> u64 = "av_frame_alloc"
+    fn frame_free(mut f: u64) = "av_frame_free"
+    fn frame_unref(f: u64) = "av_frame_unref"
+    fn frame_move(dst: u64, src: u64) = "av_frame_move_ref"
+    fn drop_side_data(list: u64, n: u64) = "av_frame_side_data_free"
+    fn frame_props(dst: u64, src: u64) -> i32 = "av_frame_copy_props"
+    // swscale, swresample
+    fn sws_new() -> u64 = "sws_alloc_context"
+    fn sws_free(mut c: u64) = "sws_free_context"
+    fn sws_run(c: u64, dst: u64, src: u64) -> i32 = "sws_scale_frame"
+    fn swr_new(mut c: u64, out_layout: u64, out_fmt: i32, out_rate: i32, in_layout: u64, in_fmt: i32, in_rate: i32, off: i32, log: u64) -> i32 = "swr_alloc_set_opts2"
+    fn swr_init(c: u64) -> i32 = "swr_init"
+    fn swr_free(mut c: u64) = "swr_free"
+    fn swr_run(c: u64, @ptr out: [u64], n: i32, planes: u64, count: i32) -> i32 = "swr_convert"
+    fn swr_room(c: u64, n: i32) -> i32 = "swr_get_out_samples"
+    fn layout_default(l: u64, n: i32) = "av_channel_layout_default"
+}
+
+const AGAIN: i32 = - 11
+const EOF: i32 = - 541478725
+const EXIT: i32 = - 1414092869
+const NOPTS: i64 = - 9_223_372_036_854_775_808
+
+// AVFormatContext
+const F_INPUT: u64 = 8
+const F_PB: u64 = 32
+const F_STREAMS_N: u64 = 44
+const F_STREAMS: u64 = 48
+const F_START: u64 = 96
+const F_DURATION: u64 = 104
+const F_BITRATE: u64 = 112
+const F_META: u64 = 192
+// AVStream
+const S_PAR: u64 = 16
+const S_BASE: u64 = 32
+const S_DISPOSITION: u64 = 64
+const S_DISCARD: u64 = 68
+const S_META: u64 = 80
+const S_FPS: u64 = 88
+const S_PICTURE: u64 = 96
+const S_REAL_FPS: u64 = 204
+// AVCodecParameters
+const P_KIND: u64 = 0
+const P_ID: u64 = 4
+const P_SIDE: u64 = 32
+const P_SIDE_N: u64 = 40
+const P_FORMAT: u64 = 44
+const P_BITRATE: u64 = 48
+const P_W: u64 = 72
+const P_H: u64 = 76
+const P_SAR: u64 = 80
+const P_PRIMARIES: u64 = 104
+const P_TRC: u64 = 108
+const P_CHANNELS: u64 = 132
+const P_HZ: u64 = 152
+// AVCodecContext
+const C_PKT_BASE: u64 = 92
+const C_GET_FORMAT: u64 = 192
+const C_HW: u64 = 560
+const C_HW_EXTRA: u64 = 572
+const C_THREADS: u64 = 656
+const C_SKIP: u64 = 704
+const C_MAX_PIXELS: u64 = 792
+// AVPacket
+const K_PTS: u64 = 8
+const K_SIZE: u64 = 32
+const K_STREAM: u64 = 36
+// AVFrame
+const R_LINESIZE: u64 = 64
+const R_PLANES: u64 = 96
+const R_W: u64 = 104
+const R_H: u64 = 108
+const R_SAMPLES: u64 = 112
+const R_FORMAT: u64 = 116
+const R_HZ: u64 = 180
+const R_SIDE: u64 = 264
+const R_SIDE_N: u64 = 272
+const R_FLAGS: u64 = 276
+const R_RANGE: u64 = 280
+const R_PRIMARIES: u64 = 284
+const R_TRC: u64 = 288
+const R_SPACE: u64 = 292
+const R_PTS: u64 = 304
+const R_LAYOUT: u64 = 384
+const R_DURATION: u64 = 408
+// SwsContext
+const X_THREADS: u64 = 40
+
+const PIX_D3D11: i32 = 171
+const PIX_BGRA: i32 = 28
+const PIX_GBRP16: i32 = 77
+
+fn check_versions() -> bool needs { Ff } {
+    Ff.util_version() >> 16 == 61 && Ff.codec_version() >> 16 == 63 && Ff.format_version() >> 16 == 63
+}
+fn ff_error(e: i32) -> str needs { Ff } {
+    let b = kova.sys.zeros(128)
+    let _ = Ff.strerror(e, mut b, 128)
+    std.text.from_utf8_lossy(kova.codec.clip(b, 0, zero_at(b)))
+}
+fn zero_at(b: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < b.len() && b[n] != 0 { n += 1 }
+    n
+}
+/// An `AVRational`. 0 when it is not set.
+fn ratio(p: u64, off: u64) -> f64 needs { std.Unsafe } {
+    let d = kova.sys.rdi32(p, off + 4)
+    if d == 0 { 0.0 } else { kova.sys.rdi32(p, off).to_f64() / d.to_f64() }
+}
+/// A tag, cut at 1000 bytes.
+fn meta(d: u64, k: [u8]) -> str needs { kova.sys.Raw, Ff } {
+    let e = if d != 0 { Ff.dict_get(d, k, 0, 0) } else { 0u64 }
+    if e == 0 { return "" }
+    kova.sys.cstr_at(kova.sys.rd64(e, 8), 1000)
+}
+fn free_packet(move p: u64) needs { Ff } {
+    let q = p
+    Ff.packet_free(mut q)
+}
+fn free_frame(move f: u64) needs { Ff } {
+    let q = f
+    Ff.frame_free(mut q)
+}

@@ -1,0 +1,105 @@
+namespace kova
+
+/// Decodes every file named in `list` (path, then tab separated requests such as `mip=1`, or `frame=2` for the second picture of an animation) and appends one JSON line per file to `out`. A crash therefore
+/// shows as the first file without a line. With `dump` the finished pixels are written there too.
+pub fn probe(list: str, out: str, dump: str) needs { kova.sys.Raw, kova.codec.Codecs, kova.image.Kern, kova.image.Cms, std.tasks.Tasks, std.sys.Fs } {
+    let names = std.sys.Fs.read(list) ?? []
+    let f = kova.sys.Win.create_file(kova.sys.wide(out), 4, 1, 0, 4, 0x80, 0)
+    let at: u64 = 0
+    let i: u64 = 0
+    while at < names.len() {
+        let from = at
+        let to = std.bytes.next_line(names, mut at)
+        let row = std.text.from_utf8_lossy(names[from..to])
+        if row.len() == 0 { continue }
+        let line = probe_one(row, if dump.len() > 0 { "$dump/$i.raw" } else { "" })
+        let wrote: u32 = 0
+        let _ = kova.sys.Win.write_file(f, std.bytes.of_str(line), line.len().to_u32(), mut wrote, 0)
+        i += 1
+    }
+    let _ = kova.sys.Win.close(f)
+}
+
+fn quote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    b.push_byte('"')
+    for c in std.bytes.of_str(s) {
+        if c == '"' || c == '\\' { b.push_byte('\\') }
+        b.push_byte(if c < 32 { ' ' } else { c })
+    }
+    b.push_byte('"')
+    b.into_str_lossy()
+}
+fn number(parts: [str], key: str) -> u32 {
+    for q in parts { if q.starts_with("$key=") { return (std.text.parse_u64(q[key.len() + 1..]) ?? 0).to_u32() } }
+    0
+}
+/// Shows frame `n` of an animation, after starting over once, and returns how long it stays.
+fn play(d: [u8], path: str, n: u32, mut p: kova.codec.Picture, mut loops: u32) -> u64 needs { kova.codec.Player } fails { kova.codec.DecodeError } {
+    let a = kova.codec.Anim.open(d, kova.codec.detect(d, path))?
+    defer a.close()
+    loops = a.loops
+    p.frames = a.frames
+    p.may_alpha = true
+    let at = p.alloc(a.w, a.h, .Bgra8, kova.codec.Want { path: "" })?
+    let _ = a.next(at)
+    a.rewind()
+    let us: u64 = 0
+    for i in 0..n {
+        us = a.next(at) ?? 0
+        if us == 0 { fail kova.codec.bad("Die Animation endet nach $i Einzelbildern") }
+    }
+    us
+}
+
+fn probe_one(row: str, dump: str) -> str needs { kova.sys.Raw, kova.codec.Codecs, kova.image.Kern, kova.image.Cms, std.tasks.Tasks, std.sys.Fs } {
+    let parts = row.split("\t")
+    let path = parts[0].clone()
+    let d = std.sys.Fs.read(path) ?? []
+    let kind = kova.codec.kind_name(kova.codec.detect(kova.codec.clip(d, 0, 65536), path))
+    let p = kova.codec.Picture {}
+    let want = kova.codec.Want { path: path.clone(), side: number(parts, "side"), page: number(parts, "page"), mip: number(parts, "mip"), face: number(parts, "face"), develop: number(parts, "develop"), budget: if number(parts, "budget") > 0 { number(parts, "budget").to_u64() * 1_048_576 } else { 4_294_967_296 } }
+    let t = kova.sys.now_us()
+    let error = ""
+    let stay: u64 = 0
+    let loops: u32 = 0
+    try {
+        kova.codec.open(d, want, mut p)?
+        if number(parts, "frame") > 0 {
+            p.drop_pixels()
+            let q = kova.codec.Picture { frames: p.frames, decoder: p.decoder.clone() }
+            stay = play(d, path, number(parts, "frame"), mut q, mut loops)?
+            p = q
+        }
+        kova.image.finish(mut p, want)?
+    } catch { e => { error = e.what.clone() } }
+    let us = kova.sys.now_us() - t
+    let samples = ""
+    if error.len() == 0 {
+        for i in 0..9u32 {
+            let x = (p.w * (i % 3 * 2 + 1) / 6).to_u64()
+            let y = (p.h * (i / 3 * 2 + 1) / 6).to_u64()
+            let v = kova.sys.rd32(p.bits, (y * p.w.to_u64() + x) * 4)
+            if i > 0 { samples.push(",") }
+            samples.push("[${(v >> 16) & 255},${(v >> 8) & 255},${v & 255},${if p.opaque { 255u32 } else { v >> 24 }}]")
+        }
+        if dump.len() > 0 {
+            let raw = kova.sys.bytes_at(p.bits, p.w.to_u64() * p.h.to_u64() * 4)
+            std.sys.Fs.write_atomic(dump, raw) catch { _ => {} }
+        }
+    }
+    let notes = ""
+    for n in p.notes {
+        if notes.len() > 0 { notes.push(" | ") }
+        notes.push(n)
+    }
+    let fallback = notes.contains("Ersatz-Decoder")
+    let facts = ""
+    for f in p.info {
+        if facts.len() > 0 { facts.push(" | ") }
+        facts.push("${f.0}: ${f.1}")
+    }
+    let line = "{\"file\":${quote(path)},\"kind\":${quote(kind)},\"format\":${quote(p.format)},\"variant\":${quote(p.variant)},\"w\":${p.w},\"h\":${p.h},\"opaque\":${p.opaque},\"depth\":${p.depth},\"space\":${quote(p.space)},\"pages\":${p.pages},\"frames\":${p.frames},\"decoder\":${quote(p.decoder)},\"fallback\":$fallback,\"ms\":${us / 1000}.${us % 1000 / 100},\"stay\":$stay,\"loops\":$loops,\"note\":${quote(notes)},\"info\":${quote(facts)},\"error\":${quote(error)},\"samples\":[$samples]}\n"
+    p.drop_pixels()
+    line
+}

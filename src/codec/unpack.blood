@@ -1,0 +1,76 @@
+namespace kova.codec
+
+/// libdeflate. It needs the whole input and works fastest when the size is known.
+pub shareable extern service Deflate {
+    fn new() -> u64 = "libdeflate_alloc_decompressor"
+    fn free(d: u64) = "libdeflate_free_decompressor"
+    fn raw(d: u64, s: u64, sn: u64, @ptr mut o: [u8], on: u64, mut got: u64) -> i32 = "libdeflate_deflate_decompress"
+    fn zlib(d: u64, s: u64, sn: u64, @ptr mut o: [u8], on: u64, mut got: u64) -> i32 = "libdeflate_zlib_decompress"
+    fn gzip(d: u64, s: u64, sn: u64, @ptr mut o: [u8], on: u64, mut got: u64) -> i32 = "libdeflate_gzip_decompress"
+}
+@derive(Copy, Eq)
+pub enum Wrap { Raw, Zlib, Gzip }
+
+/// Inflates `s`. The result grows up to `most_bytes`; an exact `size` avoids the guessing. Empty when damaged.
+pub fn inflate(s: [u8], wrap: Wrap, size: u64, most_bytes: u64) -> Vec<u8> needs { kova.sys.Win, Deflate } {
+    let d = Deflate.new()
+    if d == 0 { return [] }
+    defer Deflate.free(d)
+    let n = if size > 0 { least(size, most_bytes) } else { least(most(s.len().saturating_mul(4), 65536), most_bytes) }
+    loop {
+        let o = kova.sys.zeros(n)
+        let got: u64 = 0
+        let rc = match wrap {
+            .Raw => Deflate.raw(d, addr(s), s.len(), mut o, n, mut got)
+            .Zlib => Deflate.zlib(d, addr(s), s.len(), mut o, n, mut got)
+            .Gzip => Deflate.gzip(d, addr(s), s.len(), mut o, n, mut got)
+        }
+        if rc == 0 { return copy_of(clip(o, 0, got)) }
+        if rc != 3 || n >= most_bytes { return [] }
+        n = least(n * 4, most_bytes)
+    }
+}
+
+/// The file `name` inside a ZIP archive.
+pub fn zip_entry(d: [u8], name: str, most_bytes: u64) -> Option<Vec<u8>> needs { kova.sys.Raw, Deflate } {
+    let i = if d.len() > 22 { d.len() - 22 } else { return .None }
+    let stop = if d.len() > 65558 { d.len() - 65558 } else { 0u64 }
+    while le32(d, i) != 0x0605_4B50 {
+        if i <= stop { return .None }
+        i -= 1
+    }
+    let at = le32(d, i + 16).to_u64()
+    for _ in 0..le16(d, i + 10) {
+        if le32(d, at) != 0x0201_4B50 { return .None }
+        let n = le16(d, at + 28).to_u64()
+        if n == name.len() && tag(d, at + 46, name) {
+            let head = le32(d, at + 42).to_u64()
+            let from = head + 30 + le16(d, head + 26).to_u64() + le16(d, head + 28).to_u64()
+            let body = clip(d, from, le32(d, at + 20).to_u64())
+            return match le16(d, at + 10) {
+                0 => .Some(copy_of(body))
+                8 => {
+                    let v = inflate(body, .Raw, le32(d, at + 24).to_u64(), most_bytes)
+                    if v.len() > 0 { .Some(v) } else { .None }
+                }
+                _ => .None
+            }
+        }
+        at += 46 + n + le16(d, at + 30).to_u64() + le16(d, at + 32).to_u64()
+    }
+    .None
+}
+
+/// OpenRaster and Krita keep a finished picture of all layers next to them.
+pub fn open_raster(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Pngs, Px, Cicp, std.tasks.Tasks } fails { DecodeError } {
+    let krita = tag(d, 30, "mimetypeapplication/x-k")
+    for (name, what) in [("mergedimage.png", ""), ("preview.png", "Vorschau"), ("Thumbnails/thumbnail.png", "Vorschau")] {
+        let .Some(v) = zip_entry(d, name, want.budget) else { continue }
+        png(v, want, mut p)?
+        p.format = if krita { "Krita" } else { "OpenRaster" }
+        p.variant = "Gesamtbild, ${p.variant}"
+        if what.len() > 0 { p.note("Die Datei enthält kein Gesamtbild, gezeigt wird die kleine Vorschau") }
+        return
+    }
+    fail variant("Die Datei enthält weder Gesamtbild noch Vorschau")
+}

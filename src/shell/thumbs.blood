@@ -1,0 +1,339 @@
+namespace kova.shell
+
+// Explorer preview provider, built as its own DLL. Windows loads it into a short-lived host process.
+//
+// An object is one block of memory:
+//   0 method table of IThumbnailProvider or IClassFactory, 8 method table of IInitializeWithStream,
+//   16 references u32, 24 IStream, 32 first table (5 entries), 72 second table (4 entries), 104 lock
+
+const OBJECT: u64 = 112
+const TIME_LIMIT: u64 = 10_000
+const FILE_LIMIT: u64 = 536_870_912
+const SIDE_LIMIT: u32 = 4096
+const CLSID: str = "7c1d3a52-9e84-4b6f-8a07-52f0d9c3b1e6"
+const UNKNOWN: str = "00000000-0000-0000-c000-000000000046"
+const FACTORY: str = "00000001-0000-0000-c000-000000000046"
+const PROVIDER: str = "e357fccd-a995-4576-b01f-234630154e96"
+const WITH_STREAM: str = "b824b49d-22ac-4161-ac8a-9916e8fa3f7f"
+/// The provider Windows itself uses for photos.
+const WINDOWS_PHOTOS: str = "c7657c4a-9f68-40fa-a4df-96bc08eb3551"
+/// Libraries the decoders load on first use. Missing ones would raise an exception in the host.
+const CODECS: [str; 20] = ["turbojpeg.dll", "spng.dll", "lcms2-2.dll", "avcodec-63.dll", "avutil-61.dll", "swscale-10.dll", "bcdec.dll", "openjp2.dll", "libwebp.dll", "libwebpdemux.dll", "tiff.dll", "avif.dll", "heif.dll", "jxl.dll", "jxl_threads.dll", "deflate.dll", "resvg.dll", "OpenEXRCore-3_5.dll", "raw_r.dll", "ktx.dll"]
+
+const E_NOINTERFACE: i32 = - 2_147_467_262
+const E_POINTER: i32 = - 2_147_467_261
+const E_FAIL: i32 = - 2_147_467_259
+const E_UNEXPECTED: i32 = - 2_147_418_113
+const E_OUTOFMEMORY: i32 = - 2_147_024_882
+const E_ALREADY: i32 = - 2_147_023_649
+const E_TIMEOUT: i32 = - 2_147_023_436
+const E_NO_AGGREGATION: i32 = - 2_147_221_232
+const E_NO_CLASS: i32 = - 2_147_221_231
+
+shareable extern service Preview {
+    fn alloc(n: u64) -> u64 = "CoTaskMemAlloc"
+    fn dib(dc: u64, @ptr info: [u8], usage: u32, mut bits: u64, section: u64, off: u32) -> u64 = "CreateDIBSection"
+    fn delete_object(h: u64) -> i32 = "DeleteObject"
+    fn module_of(flags: u32, at: u64, mut m: u64) -> i32 = "GetModuleHandleExW"
+    fn lock(at: u64) = "AcquireSRWLockExclusive"
+    fn unlock(at: u64) = "ReleaseSRWLockExclusive"
+    @indirect fn seek(fp: u64, this: u64, to: i64, how: u32, mut at: u64) -> i32
+    @indirect fn read(fp: u64, this: u64, dst: u64, n: u32, mut got: u32) -> i32
+    @indirect fn stat(fp: u64, this: u64, @ptr mut out: [u8], flags: u32) -> i32
+    @indirect fn initialize(fp: u64, this: u64, stream: u64, mode: u32) -> i32
+    @indirect fn thumbnail(fp: u64, this: u64, side: u32, mut bmp: u64, mut alpha: u32) -> i32
+}
+extern service Methods {
+    @c_symbol("kt_query") fn query() -> std.ffi.CFn<u64>
+    @c_symbol("kt_add") fn add() -> std.ffi.CFn<u64>
+    @c_symbol("kt_release") fn release() -> std.ffi.CFn<u64>
+    @c_symbol("kt_thumbnail") fn thumbnail() -> std.ffi.CFn<u64>
+    @c_symbol("kt_initialize") fn initialize() -> std.ffi.CFn<u64>
+    @c_symbol("kt_factory_query") fn factory_query() -> std.ffi.CFn<u64>
+    @c_symbol("kt_create") fn create() -> std.ffi.CFn<u64>
+    @c_symbol("kt_lock") fn lock() -> std.ffi.CFn<u64>
+    @c_symbol("kt_work") fn work() -> std.ffi.CFn<u64>
+}
+
+fn is_guid(at: u64, s: str) -> bool needs { kova.sys.Raw } { kova.sys.bytes_at(at, 16) == kova.sys.guid(s) }
+/// Both interfaces share their methods, so the object is found from either pointer.
+fn base(this: u64) -> u64 needs { std.Unsafe } { if kova.sys.rd64(this, 0) == this + 32 { this } else { this - 8 } }
+fn new_object(first: [u64], second: [u64]) -> u64 needs { kova.sys.Raw, Preview } {
+    let o = Preview.alloc(OBJECT)
+    if o == 0 { return 0 }
+    kova.sys.wr64(o, 0, o + 32)
+    kova.sys.wr64(o, 8, o + 72)
+    kova.sys.wr64(o, 16, 1)
+    kova.sys.wr64(o, 24, 0)
+    kova.sys.wr64(o, 104, 0)
+    for i in 0..first.len() { kova.sys.wr64(o, 32 + i * 8, first[i]) }
+    for i in 0..second.len() { kova.sys.wr64(o, 72 + i * 8, second[i]) }
+    o
+}
+
+/// Adds to a shared counter and answers the new value.
+fn count(at: u64, lock: u64, by: u32) -> u32 needs { std.Unsafe, Preview } {
+    Preview.lock(lock)
+    let n = kova.sys.rd32(at, 0).wrapping_add(by)
+    kova.sys.wr32(at, 0, n)
+    Preview.unlock(lock)
+    n
+}
+@c_fn("kt_add")
+fn object_add(this: u64) -> u32 {
+    provide { std.Unsafe, Preview } { count(base(this) + 16, base(this) + 104, 1) }
+}
+@c_fn("kt_release")
+fn object_release(this: u64) -> u32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, Preview } {
+        let o = base(this)
+        let left = count(o + 16, o + 104, 0xFFFF_FFFF)
+        if left == 0 {
+            let stream = kova.sys.rd64(o, 24)
+            kova.sys.release(mut stream)
+            kova.sys.Win.co_free(o)
+        }
+        left
+    }
+}
+@c_fn("kt_query")
+fn object_query(this: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com } {
+        if out == 0 || iid == 0 { return E_POINTER }
+        let o = base(this)
+        let at = if is_guid(iid, UNKNOWN) || is_guid(iid, PROVIDER) { o } else if is_guid(iid, WITH_STREAM) { o + 8 } else { 0u64 }
+        kova.sys.wr64(out, 0, at)
+        if at == 0 { return E_NOINTERFACE }
+        let _ = object_add(o)
+        0
+    }
+}
+@c_fn("kt_factory_query")
+fn factory_query(this: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com } {
+        if out == 0 || iid == 0 { return E_POINTER }
+        let ok = is_guid(iid, UNKNOWN) || is_guid(iid, FACTORY)
+        kova.sys.wr64(out, 0, if ok { this } else { 0 })
+        if !ok { return E_NOINTERFACE }
+        let _ = object_add(this)
+        0
+    }
+}
+@c_fn("kt_lock")
+fn factory_lock(_this: u64, _on: i32) -> i32 { 0 }
+@c_fn("kt_create")
+fn factory_create(_this: u64, outer: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, Preview, Methods } {
+        if out == 0 { return E_POINTER }
+        kova.sys.wr64(out, 0, 0)
+        if outer != 0 { return E_NO_AGGREGATION }
+        let q = Methods.query().raw()
+        let a = Methods.add().raw()
+        let r = Methods.release().raw()
+        let o = new_object([q, a, r, Methods.thumbnail().raw()], [q, a, r, Methods.initialize().raw()])
+        if o == 0 { return E_OUTOFMEMORY }
+        let e = object_query(o, iid, out)
+        let _ = object_release(o)
+        e
+    }
+}
+@c_fn("kt_initialize")
+fn initialize(this: u64, stream: u64, _mode: u32) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, Preview } {
+        if stream == 0 { return E_POINTER }
+        let o = base(this)
+        // Set once, so `thumbnail` may use it without the lock.
+        Preview.lock(o + 104)
+        let free = kova.sys.rd64(o, 24) == 0
+        if free { kova.sys.wr64(o, 24, stream) }
+        Preview.unlock(o + 104)
+        if !free { return E_ALREADY }
+        // Slot 1 is AddRef, which has the shape of Release.
+        let _ = kova.sys.Com.release(kova.sys.slot(stream, 1), stream)
+        0
+    }
+}
+
+@c_fn("kt_thumbnail")
+fn thumbnail(this: u64, side: u32, bitmap: u64, alpha: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, Preview, Methods } {
+        if bitmap == 0 || alpha == 0 { return E_POINTER }
+        kova.sys.wr64(bitmap, 0, 0)
+        kova.sys.wr32(alpha, 0, 0)
+        let stream = kova.sys.rd64(base(this), 24)
+        if stream == 0 { return E_UNEXPECTED }
+        let end = kova.sys.Win.tick() + TIME_LIMIT
+        let n = if side < 16 { 16 } else if side > SIDE_LIMIT { SIDE_LIMIT } else { side }
+        let name = stream_name(stream)
+        let kind: u32 = 0
+        let made = ask_windows(stream, name, n, mut kind)
+        if made != 0 {
+            kova.sys.wr64(bitmap, 0, made)
+            kova.sys.wr32(alpha, 0, kind)
+            return 0
+        }
+        let d = stream_bytes(stream, FILE_LIMIT, end)
+        if d.len() == 0 { return E_FAIL }
+        let job = Preview.alloc(JOB)
+        if job == 0 { return E_OUTOFMEMORY }
+        kova.sys.wr64(job, 0, 2)
+        kova.sys.wr64(job, 8, 0)
+        kova.sys.wr64(job, 24, 0)
+        kova.sys.wr64(job, 16, std.hot.box_new_shared(Order { d, side: n, name }))
+        let t = kova.sys.Win.create_thread(0, 8_388_608, Methods.work().raw(), job, 0x1_0000, 0)
+        if t == 0 {
+            std.hot.box_drop<Order>(kova.sys.rd64(job, 16))
+            kova.sys.Win.co_free(job)
+            return E_FAIL
+        }
+        let now = kova.sys.Win.tick()
+        let done = kova.sys.Win.wait(t, if end > now { (end - now).to_u32() } else { 0 }) == 0
+        let _ = kova.sys.Win.close(t)
+        let h: u64 = 0
+        if done {
+            h = kova.sys.rd64(job, 8)
+            kova.sys.wr64(job, 8, 0)
+        } else {
+            // Decoders look at this now and then and stop.
+            kova.sys.wr32(job, 4, 1)
+        }
+        drop_job(job)
+        if h == 0 { return if done { E_FAIL } else { E_TIMEOUT } }
+        kova.sys.wr64(bitmap, 0, h)
+        kova.sys.wr32(alpha, 0, 2)
+        0
+    }
+}
+
+struct Order { d: Vec<u8>, side: u32, name: str }
+/// Shared by the caller and the decoding thread: 0 references u32, 4 given up u32, 8 finished bitmap, 16 `Order`, 24 lock.
+const JOB: u64 = 32
+fn drop_job(job: u64) needs { kova.sys.Raw, Preview } {
+    if count(job, job + 24, 0xFFFF_FFFF) != 0 { return }
+    if kova.sys.rd64(job, 8) != 0 { let _ = Preview.delete_object(kova.sys.rd64(job, 8)) }
+    kova.sys.Win.co_free(job)
+}
+@c_fn("kt_work")
+fn work(job: u64) -> u32 {
+    // Inline tasks: a thread pool would outlive the request.
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, Preview, Methods, kova.image.Kern, kova.image.Cms, kova.codec.Codecs, std.tasks.Tasks.Deterministic } {
+        let o = std.hot.box_into_inner<Order>(kova.sys.rd64(job, 16))
+        if load_codecs() {
+            if render_thumbnail(o.d, o.side, o.name, job + 4) is .Some(p) { kova.sys.wr64(job, 8, to_bitmap(p.0, p.1, p.2)) }
+        }
+        drop_job(job)
+        0
+    }
+}
+fn to_bitmap(w: u32, h: u32, px: [u32]) -> u64 needs { kova.sys.Raw, Preview } {
+    let i: Vec<u8> = []
+    i.push_u32_le(40)
+    i.push_u32_le(w)
+    // Negative: rows from the top.
+    i.push_u32_le(0u32.wrapping_sub(h))
+    i.push_bytes([1, 0, 32, 0])
+    for _ in 0..7u64 { i.push_u32_le(0) }
+    let bits: u64 = 0
+    let b = Preview.dib(0, i, 0, mut bits, 0, 0)
+    if b != 0 && bits != 0 { for k in 0..px.len() { kova.sys.wr32(bits, k * 4, px[k]) } }
+    b
+}
+/// Loads the codec libraries by full path, so that the later delayed loading finds them by name.
+fn load_codecs() -> bool needs { kova.sys.Raw, Preview, Methods } {
+    let m: u64 = 0
+    if Preview.module_of(6, Methods.work().raw(), mut m) == 0 { return false }
+    let buf = kova.sys.units(32768)
+    let _ = kova.sys.Win.module_file(m, mut buf, 32768)
+    let path = kova.sys.from_wide(buf)
+    let cut = path.rfind("\\") ?? 0
+    for c in CODECS {
+        if kova.sys.Win.load_library(kova.sys.wide("${path[..cut]}\\codecs\\$c"), 0, 0x1100) == 0 { return false }
+    }
+    true
+}
+
+fn stream_name(s: u64) -> str needs { kova.sys.Raw, Preview } {
+    let st = kova.sys.zeros(80)
+    if Preview.stat(kova.sys.slot(s, 12), s, mut st, 0) < 0 { return "" }
+    let at = kova.codec.le64(st, 0)
+    if at == 0 { return "" }
+    let n: u64 = 0
+    while n < 32767 && kova.sys.rd16(at, n * 2) != 0 { n += 1 }
+    let name = kova.sys.from_wide(kova.sys.units_at(at, n))
+    kova.sys.Win.co_free(at)
+    name
+}
+/// At most `most` bytes from the start; nothing when the stream is larger than the limit or too slow.
+fn stream_bytes(s: u64, most: u64, end: u64) -> Vec<u8> needs { kova.sys.Raw, Preview } {
+    let n: u64 = 0
+    let at: u64 = 0
+    if Preview.seek(kova.sys.slot(s, 5), s, 0, 2, mut n) < 0 || Preview.seek(kova.sys.slot(s, 5), s, 0, 0, mut at) < 0 || n > FILE_LIMIT { return [] }
+    if n > most { n = most }
+    let d = kova.sys.zeros(n)
+    let got: u64 = 0
+    while got < n {
+        let k: u32 = 0
+        let ask = if n - got < 1_048_576 { n - got } else { 1_048_576u64 }
+        if kova.sys.Win.tick() > end || Preview.read(kova.sys.slot(s, 3), s, kova.sys.Win.addr8(d, 0, 0) + got, ask.to_u32(), mut k) < 0 { return [] }
+        if k == 0 { break }
+        got += k.to_u64()
+    }
+    d.truncate(got)
+    d
+}
+/// Files Windows previews well stay with its own provider. 0 when it cannot read this one.
+fn ask_windows(s: u64, name: str, side: u32, mut kind: u32) -> u64 needs { kova.sys.Raw, Preview } {
+    let head = stream_bytes(s, 16, kova.sys.Win.tick() + TIME_LIMIT)
+    if !windows_reads(name.lower(), head) { return 0 }
+    let at: u64 = 0
+    if Preview.seek(kova.sys.slot(s, 5), s, 0, 0, mut at) < 0 { return 0 }
+    let p: u64 = 0
+    if kova.sys.Win.co_create(kova.sys.guid(WINDOWS_PHOTOS), 0, 1, kova.sys.guid(PROVIDER), mut p) < 0 { return 0 }
+    let bmp: u64 = 0
+    let i = kova.sys.query(p, WITH_STREAM)
+    if i != 0 && Preview.initialize(kova.sys.slot(i, 3), i, s, 0) >= 0 {
+        if Preview.thumbnail(kova.sys.slot(p, 3), p, side, mut bmp, mut kind) < 0 { bmp = 0 }
+    }
+    kova.sys.release(mut i)
+    kova.sys.release(mut p)
+    bmp
+}
+fn windows_reads(name: str, d: [u8]) -> bool {
+    let first = kova.codec.le32(d, 0)
+    if first == 0x474E_5089 { return ends(name, [".png"]) }
+    if first & 0xFFFF == 0xD8FF { return ends(name, [".jpg", ".jpeg", ".jpe", ".jfif", ".jif"]) }
+    if first == 0x3846_4947 { return ends(name, [".gif"]) }
+    if first & 0xFFFF == 0x4D42 { return ends(name, [".bmp"]) }
+    if first == 0x002A_4949 || first == 0x2A00_4D4D { return ends(name, [".tif", ".tiff"]) }
+    first == 0x0001_0000 && ends(name, [".ico"])
+}
+fn ends(name: str, xs: [str]) -> bool {
+    for x in xs { if name.ends_with(x) { return true } }
+    false
+}
+
+@export("DllGetClassObject")
+pub fn dll_get_class_object(class: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, Preview, Methods } {
+        if out == 0 { return E_POINTER }
+        kova.sys.wr64(out, 0, 0)
+        if class == 0 || iid == 0 || !is_guid(class, CLSID) { return E_NO_CLASS }
+        // The runtime of this DLL cannot be unloaded cleanly, so it stays until its host ends.
+        let m: u64 = 0
+        let _ = Preview.module_of(5, Methods.work().raw(), mut m)
+        let f = new_object([Methods.factory_query().raw(), Methods.add().raw(), Methods.release().raw(), Methods.create().raw(), Methods.lock().raw()], [])
+        if f == 0 { return E_OUTOFMEMORY }
+        let e = factory_query(f, iid, out)
+        let _ = object_release(f)
+        e
+    }
+}
+@export("DllCanUnloadNow")
+pub fn dll_can_unload_now() -> i32 { 1 }
+
+test "only matching content goes to windows" {
+    assert windows_reads("a.jpg", [0xFF, 0xD8, 0xFF, 0xE0])
+    assert !windows_reads("a.png", [0xFF, 0xD8, 0xFF, 0xE0])
+    assert !windows_reads("a.nef", [0x49, 0x49, 0x2A, 0])
+    assert !windows_reads("a.png", [])
+}

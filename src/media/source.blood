@@ -1,0 +1,693 @@
+namespace kova.media
+
+/// Demuxer, decoders and converters of one file. Opened by the presenter, then owned by the decoder thread.
+pub struct Source {
+    link: Link
+    port: kova.ipc.Port
+    file: u64 = 0
+    fmt: u64 = 0
+    io: u64 = 0
+    packet: u64 = 0
+    frame: u64 = 0
+    /// Last frame before the target of an exact seek.
+    cand: u64 = 0
+    has_cand: bool = false
+    /// Decoded frames that wait for a slot, in order.
+    ready: std.VecDeque<u64> = std.VecDeque.new()
+    v: Track = Track {}
+    a: Track = Track {}
+    /// Seconds of the first time stamp in the file.
+    base: f64 = 0.0
+    duration: f64 = 0.0
+    fps: f64 = 0.0
+    want_hw: bool = false
+    hw: bool = false
+    screen: Screen = Screen {}
+    // State of the current seek.
+    gen: u32 = 0
+    fresh: bool = true
+    started: bool = false
+    target: f64 = 0.0
+    exact: bool = true
+    tries: u32 = 0
+    offset: f64 = 0.0
+    floor: f64 = - 1.0e18
+    v_end: f64 = 0.0
+    last_shown: f64 = - 1.0e18
+    demuxed: bool = false
+    finished: bool = false
+    wrapped: bool = false
+    any: bool = false
+    errors: u32 = 0
+    // Sound.
+    swr: u64 = 0
+    swr_key: SwrKey = SwrKey {}
+    per_second: u32 = 0
+    /// Time line position of the next sample to write.
+    a_next: f64 = 0.0
+    a_buf: u64 = 0
+    /// Silence is due up to here, then the samples `held_at..held_n` of `a_buf`.
+    pad_to: f64 = 0.0
+    held_at: u64 = 0
+    held_n: u64 = 0
+}
+@derive(Copy, Eq)
+struct SwrKey { fmt: i32 = 0, hz: i32 = 0, ch: i32 = 0, out: u32 = 0 }
+/// One stream with its waiting packets.
+struct Track {
+    index: i32 = - 1
+    base: f64 = 0.0
+    codec: u64 = 0
+    packets: std.VecDeque<u64> = std.VecDeque.new()
+    bytes: u64 = 0
+    /// Time stamp of the packet read last.
+    newest: f64 = 0.0
+    flushed: bool = false
+    done: bool = false
+}
+@derive(Copy, Eq)
+enum Step { Done, Starved, Busy }
+
+const A_FRAMES: u64 = 96_000
+const PACKETS_MAX: u64 = 134_217_728
+/// Most pixels of a frame, 8192 x 8192.
+const PIXELS: i64 = 67_108_864
+
+fn broken(e: i32) -> kova.codec.DecodeError needs { Ff } {
+    kova.codec.DecodeError { kind: if e == EXIT { .Cancelled } else { .Damaged }, what: "Die Mediendatei ist nicht lesbar: ${ff_error(e)}" }
+}
+
+pub fn Source.open(mut s: Source, path: str) needs { kova.sys.Raw, Ff, Os, Calls } fails { kova.codec.DecodeError } {
+    s.file = open_file(path, s.port, s.link)?
+    s.open_streams()?
+}
+fn Source.open_streams(mut s: Source) needs { kova.sys.Raw, Ff, Os, Calls } fails { kova.codec.DecodeError } {
+    Ff.log_level(- 8)
+    Ff.max_alloc(536_870_912)
+    s.io = Ff.alloc_io(Ff.malloc(65536), 65536, 0, s.file, Calls.read().raw(), 0, Calls.seek().raw())
+    s.fmt = Ff.alloc_format()
+    kova.sys.wr64(s.fmt, F_PB, s.io)
+    let o: u64 = 0
+    let _ = Ff.dict_set(mut o, b"protocol_whitelist\0", b"\0", 0)
+    let _ = Ff.dict_set(mut o, b"format_whitelist\0", b"mov,matroska,webm,avi,asf,mpeg,mpegts,mpegvideo,flv,mp3,aac,wav,w64,flac,ogg,aiff,ac3,eac3,ape,wv,tta,caf,amr,h264,hevc\0", 0)
+    let _ = Ff.dict_set(mut o, b"probesize\0", b"5000000\0", 0)
+    let _ = Ff.dict_set(mut o, b"analyzeduration\0", b"3000000\0", 0)
+    let _ = Ff.dict_set(mut o, b"max_streams\0", b"64\0", 0)
+    let _ = Ff.dict_set(mut o, b"indexmem\0", b"16777216\0", 0)
+    let e = Ff.open(mut s.fmt, 0, 0, mut o)
+    Ff.dict_free(mut o)
+    if e < 0 { fail broken(e) }
+    let e2 = Ff.find_info(s.fmt, 0)
+    if e2 < 0 { fail broken(e2) }
+    s.packet = Ff.packet()
+    s.frame = Ff.frame()
+    s.cand = Ff.frame()
+    let start = kova.sys.rdi64(s.fmt, F_START)
+    s.base = if start == NOPTS { 0.0 } else { start.to_f64() / 1_000_000.0 }
+    let d = kova.sys.rdi64(s.fmt, F_DURATION)
+    s.duration = if d <= 0 { 0.0 } else { d.to_f64() / 1_000_000.0 }
+    let vi = Ff.best(s.fmt, 0, - 1, - 1, 0, 0)
+    if vi >= 0 && kova.sys.rd32(s.stream(vi), S_DISPOSITION) & 1024 == 0 { s.v.index = vi }
+    s.a.index = Ff.best(s.fmt, 1, - 1, s.v.index, 0, 0)
+    if s.v.index < 0 && s.a.index < 0 { fail kova.codec.variant("Die Datei enthält weder Bild noch Ton, die Kova Image kennt") }
+    // Packets of unused streams are dropped by the demuxer.
+    for i in 0..kova.sys.rd32(s.fmt, F_STREAMS_N) {
+        if i.to_i32() != s.v.index && i.to_i32() != s.a.index { kova.sys.wr32(s.stream(i.to_i32()), S_DISCARD, 48) }
+    }
+    if s.v.index >= 0 {
+        let st = s.stream(s.v.index)
+        s.v.base = ratio(st, S_BASE)
+        s.fps = ratio(st, S_FPS)
+        if !(s.fps > 0.0 && s.fps < 1000.0) { s.fps = ratio(st, S_REAL_FPS) }
+        if !(s.fps > 0.0 && s.fps < 1000.0) { s.fps = 25.0 }
+        s.open_video()?
+    }
+    if s.a.index >= 0 {
+        s.a.base = ratio(s.stream(s.a.index), S_BASE)
+        s.a.codec = open_codec(s.par(s.a.index), 1, 0) catch { e => {
+            // A video with sound in an unknown format still plays silently.
+            if s.v.index < 0 { fail e }
+            s.a.index = - 1
+            0
+        } }
+        s.a_buf = kova.sys.Win.valloc(0, A_FRAMES * 8, 0x3000, 4)
+    }
+}
+fn Source.stream(s: Source, i: i32) -> u64 needs { std.Unsafe } { kova.sys.rd64(kova.sys.rd64(s.fmt, F_STREAMS), i.to_u64() * 8) }
+fn Source.par(s: Source, i: i32) -> u64 needs { std.Unsafe } { kova.sys.rd64(s.stream(i), S_PAR) }
+
+fn Source.open_video(mut s: Source) needs { kova.sys.Raw, Ff, Os, Calls } fails { kova.codec.DecodeError } {
+    let par = s.par(s.v.index)
+    let w = kova.sys.rdi32(par, P_W)
+    let h = kova.sys.rdi32(par, P_H)
+    if w <= 0 || h <= 0 || w > 16384 || h > 16384 || w.to_i64() * h.to_i64() > PIXELS {
+        fail kova.codec.DecodeError { kind: .Limit, what: "Videos mit $w x $h Pixeln werden nicht unterstützt" }
+    }
+    let dev: u64 = 0
+    if s.want_hw && has_d3d11(Ff.find_decoder(kova.sys.rd32(par, P_ID))) { let _ = Ff.hw_create(mut dev, 7, 0, 0, 0) }
+    s.hw = dev != 0
+    let r = try open_codec(par, 0, dev)
+    if dev != 0 { Ff.unref(mut dev) }
+    s.v.codec = r?
+}
+fn has_d3d11(codec: u64) -> bool needs { std.Unsafe, Ff } {
+    let i: i32 = 0
+    while codec != 0 && i < 16 {
+        let c = Ff.hw_config(codec, i)
+        if c == 0 { return false }
+        if kova.sys.rdi32(c, 0) == PIX_D3D11 && kova.sys.rd32(c, 4) & 1 != 0 { return true }
+        i += 1
+    }
+    false
+}
+/// `kind` 0 video, 1 sound.
+fn open_codec(par: u64, kind: u32, dev: u64) -> u64 needs { kova.sys.Raw, Ff, Os, Calls } fails { kova.codec.DecodeError } {
+    let id = kova.sys.rd32(par, P_ID)
+    let codec = Ff.find_decoder(id)
+    if codec == 0 { fail kova.codec.variant("Für ${codec_title(id)} gibt es keinen Decoder") }
+    let c = Ff.alloc_codec(codec)
+    let _ = Ff.parameters(c, par)
+    let cpus = Os.cpus(0xFFFF)
+    kova.sys.wr32(c, C_THREADS, if kind == 1 || dev != 0 { 1 } else if cpus < 8 { cpus } else { 8 })
+    kova.sys.wr64(c, C_MAX_PIXELS, PIXELS.to_u64())
+    if dev != 0 {
+        kova.sys.wr64(c, C_HW, Ff.buffer_ref(dev))
+        kova.sys.wr64(c, C_GET_FORMAT, Calls.format().raw())
+        kova.sys.wr32(c, C_HW_EXTRA, 6)
+    }
+    let e = Ff.open_codec(c, codec, 0)
+    if e < 0 {
+        Ff.free_codec(mut c)
+        fail broken(e)
+    }
+    c
+}
+@c_fn("kv_media_format")
+fn pick_format(c: u64, list: u64) -> i32 {
+    provide { std.Unsafe, Ff } {
+        let i: u64 = 0
+        while kova.sys.rdi32(list, i * 4) != - 1 {
+            if kova.sys.rdi32(list, i * 4) == PIX_D3D11 { return PIX_D3D11 }
+            i += 1
+        }
+        // The default skips hardware formats that need no device, which here is every other one.
+        Ff.default_format(c, list)
+    }
+}
+
+fn Track.clear(mut t: Track) needs { Ff } {
+    while t.packets.pop_front() is .Some(p) { free_packet(p) }
+    t.bytes = 0
+    t.newest = - 1.0e18
+    t.flushed = false
+    t.done = false
+}
+pub fn Source.close(mut s: Source) needs { kova.sys.Raw, Ff } {
+    s.v.clear()
+    s.a.clear()
+    s.drop_ready()
+    Ff.free_codec(mut s.v.codec)
+    Ff.free_codec(mut s.a.codec)
+    Ff.frame_free(mut s.frame)
+    Ff.frame_free(mut s.cand)
+    Ff.packet_free(mut s.packet)
+    Ff.swr_free(mut s.swr)
+    s.screen.close()
+    Ff.close(mut s.fmt)
+    if s.io != 0 {
+        Ff.freep(s.io + 8)
+        Ff.free_io(mut s.io)
+    }
+    if s.a_buf != 0 { let _ = kova.sys.Win.vfree(s.a_buf, 0, 0x8000) }
+    if s.file != 0 { close_file(s.file) }
+}
+fn Source.drop_ready(mut s: Source) needs { Ff } {
+    while s.ready.pop_front() is .Some(f) { free_frame(f) }
+}
+
+/// Body of the decoder thread.
+fn Source.run(mut s: Source) needs { kova.sys.Raw, Ff, Os, Calls, Tone, kova.image.Kern, std.tasks.Tasks } {
+    loop {
+        let c = s.link.get()
+        if c.quit != 0 { return }
+        if c.gen != s.gen {
+            s.gen = c.gen
+            s.begin(c)
+        }
+        if s.finished && c.looping != 0 && s.any && s.v_length() > 0.02 { s.wrap() }
+        let moved = !s.finished && s.step(c)
+        // A slot can come free without a signal of our own, when the UI holds all of them.
+        if !moved { let _ = kova.sys.Win.wait(s.link.ev_dec, if !s.finished && c.running != 0 { 50 } else { 0xFFFF_FFFF }) }
+    }
+}
+fn Source.begin(mut s: Source, c: Ctl) needs { kova.sys.Raw, Ff } {
+    s.target = c.target
+    s.exact = c.exact != 0
+    s.tries = 0
+    s.offset = 0.0
+    s.floor = - 1.0e18
+    s.last_shown = - 1.0e18
+    s.v_end = 0.0
+    s.a_next = s.target
+    s.started = false
+    s.wrapped = false
+    // `per_second` is fixed for one seek.
+    s.per_second = 0
+    s.pad_to = 0.0
+    s.held_n = 0
+    if !(s.fresh && s.target <= 0.0) { s.jump(s.target) }
+    s.fresh = false
+}
+/// Moves the demuxer to the key frame at or before `t` seconds.
+fn Source.jump(mut s: Source, t: f64) needs { kova.sys.Raw, Ff } {
+    s.v.clear()
+    s.a.clear()
+    s.drop_ready()
+    s.has_cand = false
+    s.demuxed = false
+    s.finished = false
+    let ts = ((t + s.base) * 1_000_000.0).to_i64()
+    // By time these containers miss the first key frame, so the start is found by position.
+    let mpeg = kova.sys.cstr_at(kova.sys.rd64(kova.sys.rd64(s.fmt, F_INPUT), 0), 100).starts_with("mpeg")
+    if t <= 0.0 && mpeg {
+        let _ = Ff.seek(s.fmt, - 1, NOPTS, 0, 0, 2)
+    } else if Ff.seek(s.fmt, - 1, NOPTS, ts, ts, 1) < 0 { let _ = Ff.seek(s.fmt, - 1, NOPTS, ts, 9_223_372_036_854_775_807, 0) }
+    if s.v.codec != 0 { Ff.flush(s.v.codec) }
+    if s.a.codec != 0 { Ff.flush(s.a.codec) }
+    Ff.swr_free(mut s.swr)
+}
+/// Media time covered by the current pass.
+fn Source.v_length(s: Source) -> f64 { (if s.a_next > s.v_end && s.a.index >= 0 { s.a_next } else { s.v_end }) - s.offset }
+
+/// Starts the next pass. The time line runs on, so queued frames and sound stay valid.
+fn Source.wrap(mut s: Source) needs { kova.sys.Raw, Ff, Os } {
+    let lap = s.v_length()
+    let end = s.offset + lap
+    let go = false
+    s.link.edit { mut c =>
+        if c.gen == s.gen && c.looping != 0 {
+            go = true
+            c.eof = 0
+            if c.lap == 0.0 {
+                c.wrap = end
+                c.lap = lap
+            }
+        }
+    }
+    if !go { return }
+    s.offset = end
+    s.wrapped = true
+    s.v_end = end
+    s.jump(0.0)
+}
+
+/// One unit of work. False when there is nothing to do right now.
+fn Source.step(mut s: Source, c: Ctl) -> bool needs { kova.sys.Raw, Ff, Os, Calls, Tone, kova.image.Kern, std.tasks.Tasks } {
+    if s.ready.len() > 0 && s.push_frame(c) { return true }
+    let starved = false
+    if s.a.done && s.pad_to < s.v_end { s.pad_to = s.v_end }
+    let a_open = s.a.index >= 0 && (!s.a.done || s.gap() > 0 || s.held_n > 0)
+    let v_open = s.v.index >= 0 && !s.v.done
+    if s.started && a_open && c.hz != 0 {
+        if s.per_second == 0 { s.per_second = (c.hz.to_f64() / c.rate).round().to_u32() }
+        // Half a second of playing time ahead.
+        if c.written - c.taken < c.hz.to_u64() / 2 {
+            let r: Step = if s.a.done || s.gap() > 0 || s.held_n > 0 { s.flow_sound() } else { s.sound() }
+            match r {
+                .Done => return true
+                .Starved => { starved = true }
+                .Busy => {}
+            }
+        }
+    }
+    if v_open && s.ready.len() == 0 && (!s.started || c.queued < s.screen.count - 2) {
+        match s.video() {
+            .Done => return true
+            .Starved => { starved = true }
+            .Busy => {}
+        }
+    }
+    if !s.started && !v_open { return s.start(s.target) }
+    if starved && !s.demuxed {
+        if s.v.bytes + s.a.bytes > PACKETS_MAX {
+            // Badly interleaved: the clock needs sound to run on until the stream turns up again.
+            if s.started && a_open && s.per_second != 0 { s.pad_to = s.a_next + 0.25 }
+            return s.gap() > 0 && c.written - c.taken < c.hz.to_u64() / 2
+        }
+        return s.demux()
+    }
+    if !a_open && (s.v.index < 0 || s.v.done) && s.ready.len() == 0 {
+        s.finish()
+        return true
+    }
+    false
+}
+fn Source.finish(mut s: Source) needs { kova.sys.Raw, Ff, Os } {
+    s.finished = true
+    let end = s.offset + s.v_length()
+    let silent = !s.any
+    s.link.edit { mut c =>
+        if c.gen == s.gen {
+            c.length = end - s.offset
+            c.failed = if silent { 1 } else { 0 }
+            if c.looping == 0 || silent || c.length <= 0.02 {
+                c.eof = 1
+                c.end = end
+            }
+        }
+    }
+    let _ = kova.sys.Win.set_event(s.link.ev_main)
+}
+/// The target is reached: the clock may run from `at`.
+fn Source.start(mut s: Source, at: f64) -> bool needs { kova.sys.Raw, Os } {
+    s.started = true
+    s.a_next = at
+    s.link.edit { mut c =>
+        if c.gen == s.gen {
+            c.ready = 1
+            c.start = at
+            c.per_second = 0
+        }
+    }
+    let _ = kova.sys.Win.set_event(s.link.ev_main)
+    true
+}
+
+fn Source.demux(mut s: Source) -> bool needs { kova.sys.Raw, Ff } {
+    let e = Ff.read(s.fmt, s.packet)
+    if e == AGAIN { return true }
+    if e < 0 {
+        // A file that breaks off plays up to that point.
+        s.demuxed = true
+        return true
+    }
+    let i = kova.sys.rdi32(s.packet, K_STREAM)
+    let n = kova.sys.rd32(s.packet, K_SIZE).to_u64()
+    let p = s.packet
+    if i == s.v.index { s.v.keep(p, n) } else if i == s.a.index { s.a.keep(p, n) } else { Ff.packet_free(mut p) }
+    s.packet = Ff.packet()
+    true
+}
+fn Track.keep(mut t: Track, p: u64, n: u64) needs { std.Unsafe } {
+    t.packets.push_back(p)
+    t.bytes += n
+    let pts = kova.sys.rdi64(p, K_PTS)
+    if pts != NOPTS { t.newest = pts.to_f64() }
+}
+/// Decodes into `out`. `.Starved` asks for more packets, `.Busy` reports the end or a hopeless stream.
+fn Track.decode(mut t: Track, out: u64, demuxed: bool, mut errors: u32) -> Step needs { kova.sys.Raw, Ff } {
+    loop {
+        let e = Ff.receive(t.codec, out)
+        if e >= 0 {
+            errors = 0
+            return .Done
+        }
+        if e == EOF {
+            t.done = true
+            return .Busy
+        }
+        if e != AGAIN {
+            errors += 1
+            if errors > 100 { return .Busy }
+        }
+        match t.packets.pop_front() {
+            .Some(p) => {
+                t.bytes -= kova.sys.rd32(p, K_SIZE).to_u64()
+                let r = Ff.send(t.codec, p)
+                free_packet(p)
+                if r < 0 && r != AGAIN && r != EOF {
+                    errors += 1
+                    if errors > 100 { return .Busy }
+                }
+            }
+            .None => {
+                if !demuxed { return .Starved }
+                if t.flushed {
+                    t.done = true
+                    return .Busy
+                }
+                t.flushed = true
+                let _ = Ff.send(t.codec, 0)
+            }
+        }
+    }
+}
+
+fn Source.video(mut s: Source) -> Step needs { kova.sys.Raw, Ff, Os, Calls } {
+    // References far before the target must be decoded, other frames need not be.
+    let behind = !s.started && s.exact && s.next_v() < s.target - 0.5 - 4.0 / s.fps
+    kova.sys.wr32(s.v.codec, C_SKIP, if behind || s.late() { 8 } else { 0 })
+    let r = s.v.decode(s.frame, s.demuxed, mut s.errors)
+    if s.hw && s.errors > 2 {
+        s.to_software()
+        return .Done
+    }
+    if r == .Done && s.hw && kova.sys.rdi32(s.frame, R_FORMAT) != PIX_D3D11 {
+        // The graphics card does not know this profile. One thread would be too slow for software.
+        Ff.frame_unref(s.frame)
+        s.to_software()
+        return .Done
+    }
+    if r != .Done {
+        if r == .Busy { s.v.done = true }
+        let lost = s.v.done || (r == .Starved && s.v.newest * s.v.base - s.base + s.offset > s.target + 1.0 + 40.0 / s.fps)
+        if lost && !s.started && !s.has_cand && s.retry() { return .Done }
+        if s.v.done && !s.started && s.has_cand {
+            if s.emit_cand() { let _ = s.start(s.target) }
+        }
+        return r
+    }
+    let pts = kova.sys.rdi64(s.frame, R_PTS)
+    let at = if pts == NOPTS { s.v_end - s.offset } else { pts.to_f64() * s.v.base - s.base }
+    if pts == NOPTS { kova.sys.wr64(s.frame, R_PTS, ((at + s.base) / s.v.base).round().to_i64().to_u64()) }
+    let v = at + s.offset
+    if v <= s.floor + 0.0002 {
+        Ff.frame_unref(s.frame)
+        return .Done
+    }
+    if s.started || !s.exact {
+        if s.emit_frame() && !s.started { let _ = s.start(at) }
+        return .Done
+    }
+    if v <= s.target + 0.0005 {
+        Ff.frame_unref(s.cand)
+        Ff.frame_move(s.cand, s.frame)
+        s.has_cand = true
+        s.v_end = v + 1.0 / s.fps
+        return .Done
+    }
+    if !s.has_cand && s.retry() { return .Done }
+    if (!s.has_cand || s.emit_cand()) && s.emit_frame() { let _ = s.start(s.target) }
+    .Done
+}
+/// Transport streams have no index: the seek can land behind the target, or behind the last key frame.
+fn Source.retry(mut s: Source) -> bool needs { kova.sys.Raw, Ff } {
+    if s.tries == 3 || s.target <= 0.0 { return false }
+    s.tries += 1
+    let back = s.target - 2.0 * (1u32 << (s.tries * 2)).to_f64()
+    s.jump(if back > 0.0 { back } else { 0.0 })
+    true
+}
+fn Source.next_v(s: Source) -> f64 needs { std.Unsafe } {
+    match s.v.packets.front() {
+        .Some(p) => {
+            let pts = kova.sys.rdi64(p, K_PTS)
+            if pts == NOPTS { 1.0e18 } else { pts.to_f64() * s.v.base - s.base + s.offset }
+        }
+        .None => 1.0e18
+    }
+}
+fn Source.late(s: Source) -> bool needs { kova.sys.Raw, Os } {
+    if !s.started { return false }
+    let c = s.link.get()
+    c.running != 0 && s.v_end + 0.1 < c.now()
+}
+fn Source.emit_cand(mut s: Source) -> bool needs { kova.sys.Raw, Ff, Os, Calls } {
+    let f = s.cand
+    s.cand = Ff.frame()
+    s.has_cand = false
+    s.emit(f)
+}
+fn Source.emit_frame(mut s: Source) -> bool needs { kova.sys.Raw, Ff, Os, Calls } {
+    let f = s.frame
+    s.frame = Ff.frame()
+    s.emit(f)
+}
+/// Hands a frame on, copied out of video memory. False when that failed and the decoder was replaced.
+fn Source.emit(mut s: Source, f: u64) -> bool needs { kova.sys.Raw, Ff, Os, Calls } {
+    let raw = f
+    if kova.sys.rdi32(f, R_FORMAT) != PIX_D3D11 {
+        s.ready.push_back(f)
+        return true
+    }
+    let soft = Ff.frame()
+    let ok = Ff.hw_download(soft, f, 0) >= 0
+    if ok {
+        let _ = Ff.frame_props(soft, f)
+        s.ready.push_back(soft)
+    } else {
+        Ff.frame_free(mut soft)
+    }
+    Ff.frame_free(mut raw)
+    if !ok { s.to_software() }
+    ok
+}
+
+/// Rebuilds the video decoder without the graphics card and goes on after the last delivered frame.
+fn Source.to_software(mut s: Source) needs { kova.sys.Raw, Ff, Os, Calls } {
+    s.hw = false
+    s.want_hw = false
+    s.errors = 0
+    Ff.free_codec(mut s.v.codec)
+    s.open_video() catch { e => { s.v.done = true } }
+    s.tell_hardware()
+    if !s.started {
+        s.jump(s.target)
+        return
+    }
+    s.floor = s.v_end - 0.5 / s.fps
+    s.jump(s.floor - s.offset)
+}
+fn Source.tell_hardware(s: Source) needs { kova.sys.Raw, Os } {
+    s.link.edit { mut c => c.hardware = if s.hw { 1 } else { 0 } }
+    let _ = kova.sys.Win.set_event(s.link.ev_main)
+}
+
+/// Converts the oldest waiting frame into a free slot and queues it. False when no slot is free.
+fn Source.push_frame(mut s: Source, c: Ctl) -> bool needs { kova.sys.Raw, Ff, Os, Tone, kova.image.Kern, std.tasks.Tasks } {
+    let .Some(f) = s.ready.front() else { return false }
+    let at = kova.sys.rdi64(f, R_PTS).to_f64() * s.v.base - s.base
+    let v = at + s.offset
+    let d = kova.sys.rdi64(f, R_DURATION).to_f64() * s.v.base
+    let dur = if d > 0.0 && d < 10.0 { d } else { 1.0 / s.fps }
+    // Late frames are not worth the conversion, but the picture must not freeze either.
+    let skip = c.running != 0 && v + dur < c.now() && v < s.last_shown + 0.1
+    if !skip {
+        if c.queued >= s.screen.count - 1 { return false }
+        let slot = free_slot(s.port, c.held, s.screen.count)
+        if slot >= s.screen.count { return false }
+        let ok = s.screen.convert(f, slot)
+        s.last_shown = v
+        if ok {
+            s.any = true
+            let shot = Shot { slot, index: ((if at > 0.0 { at } else { 0.0 }) * s.fps + 0.5).to_u32(), v, pos: if at > 0.0 { at } else { 0.0 } }
+            s.link.edit { mut n =>
+                if n.gen == s.gen {
+                    s.link.put_shot(n.first + n.queued, shot)
+                    n.queued += 1
+                    n.held = n.held | (1u32 << slot)
+                }
+            }
+            let _ = kova.sys.Win.set_event(s.link.ev_main)
+        }
+    }
+    s.v_end = v + dur
+    if s.ready.pop_front() is .Some(old) { free_frame(old) }
+    true
+}
+/// A slot that neither waits in the queue nor belongs to the UI, or `n`.
+fn free_slot(p: kova.ipc.Port, held: u32, n: u32) -> u32 needs { std.Unsafe } {
+    for i in 0..n { if held >> i & 1 == 0 && !p.slot_busy(i.to_u64()) { return i } }
+    n
+}
+
+fn Source.sound(mut s: Source) -> Step needs { kova.sys.Raw, Ff, Os } {
+    let none: u32 = 0
+    let r = s.a.decode(s.frame, s.demuxed, mut none)
+    if r == .Busy {
+        s.a.done = true
+        if s.swr != 0 {
+            let n = Ff.swr_run(s.swr, [s.a_buf], A_FRAMES.to_i32(), 0, 0)
+            if n > 0 {
+                s.held_at = 0
+                s.held_n = n.to_u64()
+            }
+            Ff.swr_free(mut s.swr)
+        }
+        return .Done
+    }
+    if r != .Done { return r }
+    let f = s.frame
+    let n = kova.sys.rdi32(f, R_SAMPLES)
+    let hz = kova.sys.rdi32(f, R_HZ)
+    let ch = kova.sys.rdi32(f, R_LAYOUT + 4)
+    let fmt = kova.sys.rdi32(f, R_FORMAT)
+    let pts = kova.sys.rdi64(f, R_PTS)
+    if n > 0 && hz > 0 && hz <= 768_000 && ch > 0 && ch <= 64 {
+        let key = SwrKey { fmt, hz, ch, out: s.per_second }
+        if s.swr == 0 || s.swr_key != key {
+            Ff.swr_free(mut s.swr)
+            let two = kova.sys.zeros(24)
+            let out = kova.sys.Win.addr8(two, 0, 0)
+            Ff.layout_default(out, 2)
+            let _ = Ff.swr_new(mut s.swr, out, 3, s.per_second.to_i32(), f + R_LAYOUT, fmt, hz, 0, 0)
+            keep(two)
+            if s.swr != 0 && Ff.swr_init(s.swr) < 0 { Ff.swr_free(mut s.swr) }
+            s.swr_key = key
+        }
+        if s.swr != 0 {
+            let got = Ff.swr_run(s.swr, [s.a_buf], A_FRAMES.to_i32(), kova.sys.rd64(f, R_PLANES), n)
+            let at = if pts == NOPTS { s.a_next } else { pts.to_f64() * s.a.base - s.base + s.offset }
+            if got > 0 { s.place_sound(at, got.to_u64()) }
+        }
+    }
+    Ff.frame_unref(f)
+    .Done
+}
+fn keep<T>(_v: T) {}
+
+/// Puts converted samples where their time stamp belongs: gaps become silence, overlap is cut.
+fn Source.place_sound(mut s: Source, at: f64, n: u64) {
+    s.any = true
+    let off = at - s.a_next
+    let early = off < - 0.03 || (off < 0.0 && at < s.target && !s.wrapped)
+    let cut = if early { (- off * s.per_second.to_f64() + 0.5).to_u64() } else { 0u64 }
+    if off > 0.03 { s.pad_to = at }
+    if cut < n {
+        s.held_at = cut
+        s.held_n = n
+    }
+}
+/// Samples of silence that are still due.
+fn Source.gap(s: Source) -> u64 { if s.pad_to > s.a_next { ((s.pad_to - s.a_next) * s.per_second.to_f64() + 0.5).to_u64() } else { 0 } }
+fn Source.flow_sound(mut s: Source) -> Step needs { kova.sys.Raw, Os } {
+    let n = min(s.gap(), 8192)
+    if n > 0 {
+        let quiet = kova.sys.zeros(n * 8)
+        s.write_sound(kova.sys.Win.addr8(quiet, 0, 0), n)
+        keep(quiet)
+    } else {
+        s.write_sound(s.a_buf + s.held_at * 8, s.held_n - s.held_at)
+        s.held_n = 0
+    }
+    .Done
+}
+/// Appends stereo samples to the ring and waits while it is full.
+fn Source.write_sound(mut s: Source, src: u64, n: u64) needs { kova.sys.Raw, Os } {
+    s.a_next += n.to_f64() / s.per_second.to_f64()
+    let at: u64 = 0
+    while at < n {
+        let c = s.link.get()
+        if c.gen != s.gen || c.quit != 0 { return }
+        let room = RING - (c.written - c.taken)
+        if room == 0 {
+            let _ = kova.sys.Win.wait(s.link.ev_dec, 100)
+            continue
+        }
+        let from = c.written % RING
+        let k = min(n - at, min(room, RING - from))
+        let _ = kova.sys.Win.memcpy(s.link.ring + from * 8, src + at * 8, k * 8)
+        let first = false
+        s.link.edit { mut o =>
+            if o.gen == s.gen {
+                first = o.per_second == 0
+                o.per_second = s.per_second
+                o.written += k
+            }
+        }
+        // The presenter only waits for sound before it starts the clock.
+        if first || c.running == 0 { let _ = kova.sys.Win.set_event(s.link.ev_main) }
+        at += k
+    }
+}
+fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }

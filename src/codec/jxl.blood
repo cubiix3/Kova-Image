@@ -1,0 +1,202 @@
+namespace kova.codec
+
+pub extern service JxlLib {
+    fn new(mem: u64) -> u64 = "JxlDecoderCreate"
+    fn free(d: u64) = "JxlDecoderDestroy"
+    fn rewind(d: u64) = "JxlDecoderRewind"
+    fn runner(mem: u64, n: u64) -> u64 = "JxlThreadParallelRunnerCreate"
+    fn drop_runner(r: u64) = "JxlThreadParallelRunnerDestroy"
+    fn set_runner(d: u64, f: u64, r: u64) -> i32 = "JxlDecoderSetParallelRunner"
+    fn events(d: u64, e: i32) -> i32 = "JxlDecoderSubscribeEvents"
+    fn boxes(d: u64, yes: i32) -> i32 = "JxlDecoderSetDecompressBoxes"
+    fn straight(d: u64, yes: i32) -> i32 = "JxlDecoderSetUnpremultiplyAlpha"
+    fn coalesce(d: u64, yes: i32) -> i32 = "JxlDecoderSetCoalescing"
+    fn input(d: u64, p: u64, n: u64) -> i32 = "JxlDecoderSetInput"
+    fn close(d: u64) = "JxlDecoderCloseInput"
+    fn step(d: u64) -> i32 = "JxlDecoderProcessInput"
+    fn info(d: u64, @ptr mut out: [u8]) -> i32 = "JxlDecoderGetBasicInfo"
+    fn extra(d: u64, i: u64, @ptr mut out: [u8]) -> i32 = "JxlDecoderGetExtraChannelInfo"
+    fn frame(d: u64, @ptr mut out: [u8]) -> i32 = "JxlDecoderGetFrameHeader"
+    fn encoding(d: u64, target: i32, @ptr mut out: [u8]) -> i32 = "JxlDecoderGetColorAsEncodedProfile"
+    fn set_output(d: u64, @ptr enc: [u8], icc: u64, n: u64) -> i32 = "JxlDecoderSetOutputColorProfile"
+    fn icc_size(d: u64, target: i32, mut n: u64) -> i32 = "JxlDecoderGetICCProfileSize"
+    fn icc(d: u64, target: i32, @ptr mut out: [u8], n: u64) -> i32 = "JxlDecoderGetColorAsICCProfile"
+    fn out_size(d: u64, @ptr fmt: [u64], mut n: u64) -> i32 = "JxlDecoderImageOutBufferSize"
+    fn out(d: u64, @ptr fmt: [u64], buf: u64, n: u64) -> i32 = "JxlDecoderSetImageOutBuffer"
+    fn extra_out(d: u64, @ptr fmt: [u64], @ptr mut buf: [u8], n: u64, i: u32) -> i32 = "JxlDecoderSetExtraChannelBuffer"
+    fn flush(d: u64) -> i32 = "JxlDecoderFlushImage"
+    fn box_type(d: u64, @ptr mut out: [u8], plain: i32) -> i32 = "JxlDecoderGetBoxType"
+    fn set_box(d: u64, @ptr mut buf: [u8], n: u64) -> i32 = "JxlDecoderSetBoxBuffer"
+    fn end_box(d: u64) -> u64 = "JxlDecoderReleaseBoxBuffer"
+    @c_symbol("JxlThreadParallelRunner") fn run() -> std.ffi.CFn<u64>
+}
+const JXL_MORE_INPUT: i32 = 2
+const JXL_WANTS_OUTPUT: i32 = 5
+const JXL_BASIC: i32 = 64
+const JXL_COLOUR: i32 = 256
+const JXL_FRAME: i32 = 1024
+const JXL_IMAGE: i32 = 4096
+const JXL_BOX: i32 = 16384
+const JXL_BOX_END: i32 = 65536
+
+/// JxlPixelFormat: channels, sample type, native byte order, no row alignment.
+fn jxl_format(channels: u64, kind: u64) -> Vec<u64> { [channels | (kind << 32), 0, 0] }
+
+/// Frames of an animation. Their headers are read without decoding pixels.
+fn jxl_frames(d: [u8]) -> u32 needs { kova.sys.Raw, JxlLib } {
+    let c = JxlLib.new(0)
+    if c == 0 { return 1 }
+    defer JxlLib.free(c)
+    let _ = JxlLib.events(c, JXL_FRAME)
+    let _ = JxlLib.input(c, addr(d), d.len())
+    JxlLib.close(c)
+    let n: u32 = 0
+    while JxlLib.step(c) == JXL_FRAME { n += 1 }
+    kova.sys.hold(d)
+    max32(n, 1)
+}
+
+/// A decoder at work. `info` and `enc` are filled as the file is read and stay for later frames.
+pub struct JxlRun { c: u64, pool: u64, info: Vec<u8>, enc: Vec<u8>, known: bool, key: Option<u32>, ticks: u32 }
+
+fn jxl_open(at: u64, n: u64, events: i32, threads: u64) -> JxlRun needs { kova.sys.Raw, JxlLib } fails { DecodeError } {
+    let c = JxlLib.new(0)
+    if c == 0 { fail DecodeError { kind: .Decoder, what: "libjxl lässt sich nicht starten" } }
+    let pool = JxlLib.runner(0, threads)
+    if pool != 0 { let _ = JxlLib.set_runner(c, JxlLib.run().raw(), pool) }
+    let _ = JxlLib.straight(c, 1)
+    jxl_feed(c, at, n, events)
+    JxlRun { c, pool, info: kova.sys.zeros(204), enc: kova.sys.zeros(104), known: false, key: .None, ticks: 0 }
+}
+fn jxl_feed(c: u64, at: u64, n: u64, events: i32) needs { JxlLib } {
+    let _ = JxlLib.events(c, events)
+    let _ = JxlLib.input(c, at, n)
+}
+fn jxl_close(c: u64, pool: u64) needs { JxlLib } {
+    JxlLib.free(c)
+    JxlLib.drop_runner(pool)
+}
+
+pub fn jxl(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, JxlLib, Cicp, Tone, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "libjxl"
+    p.format = "JPEG XL"
+    let s = jxl_open(addr(d), d.len(), JXL_BASIC | JXL_COLOUR | JXL_IMAGE | JXL_BOX | JXL_BOX_END, want.threads)?
+    defer jxl_close(s.c, s.pool)
+    let _ = JxlLib.boxes(s.c, 1)
+    if !jxl_image(mut s, want, mut p)? { fail bad("Die JPEG-XL-Datei enthält kein Bild") }
+    if le32(s.info, 44) != 0 { p.frames = jxl_frames(d) }
+    if p.frames > 1 { p.variant = "${p.variant}, Animation mit ${p.frames} Einzelbildern" }
+    kova.sys.hold(d)
+}
+
+/// Decodes up to the end of the next frame. False when there is none left.
+fn jxl_image(mut s: JxlRun, want: Want, mut p: Picture) -> bool needs { kova.sys.Raw, JxlLib, Cicp, Tone, std.tasks.Tasks } fails { DecodeError } {
+    let c = s.c
+    let ink: Vec<u8> = []
+    let meta: Vec<u8> = []
+    defer kova.sys.hold(meta)
+    let in_box = false
+    let done = false
+    loop {
+        let e = JxlLib.step(c)
+        if e == JXL_BASIC {
+            let _ = JxlLib.info(c, mut s.info)
+            let (w, h) = (le32(s.info, 4), le32(s.info, 8))
+            if pyramid_bytes(w, h) > want.budget { fail DecodeError { kind: .Limit, what: "Das Bild mit $w x $h Bildpunkten ist zu groß" } }
+            for i in 0..least(le32(s.info, 56).to_u64(), 64) {
+                let x = kova.sys.zeros(44)
+                if JxlLib.extra(c, i, mut x) == 0 && le32(x, 0) == 4 { s.key = .Some(i.to_u32()) }
+            }
+            continue
+        }
+        if e == JXL_COLOUR {
+            s.known = JxlLib.encoding(c, 1, mut s.enc) == 0
+            continue
+        }
+        if e == JXL_FRAME {
+            let head = kova.sys.zeros(64)
+            let _ = JxlLib.frame(c, mut head)
+            s.ticks = le32(head, 0)
+            continue
+        }
+        if e == JXL_WANTS_OUTPUT {
+            jxl_buffer(c, s.info, s.enc, s.known, s.key, mut ink, want, mut p)?
+            continue
+        }
+        if e == JXL_BOX {
+            let t = kova.sys.zeros(4)
+            let _ = JxlLib.box_type(c, mut t, 1)
+            if tag(t, 0, "Exif") && meta.len() == 0 {
+                meta = kova.sys.zeros(1_048_576)
+                let room = meta.len()
+                in_box = JxlLib.set_box(c, mut meta, room) == 0
+            }
+            continue
+        }
+        if e == JXL_BOX_END || e == 7 {
+            if in_box {
+                let rest = JxlLib.end_box(c)
+                let end = meta.len() - rest
+                p.exif = copy_of(clip(meta, 4 + be32(meta, 0).to_u64(), end - least(end, 4 + be32(meta, 0).to_u64())))
+                in_box = false
+            }
+            continue
+        }
+        if e == JXL_IMAGE {
+            done = true
+            if le32(s.info, 44) != 0 { break }
+            continue
+        }
+        if e == 0 || done { break }
+        // Damaged or incomplete: show what the decoder has so far.
+        if p.buf == 0 || JxlLib.flush(c) != 0 { fail bad(if e == JXL_MORE_INPUT { "Die JPEG-XL-Datei ist unvollständig" } else { "libjxl kann die Bilddaten nicht lesen" }) }
+        p.may_alpha = true
+        p.note("Die Datei ist unvollständig, gezeigt wird eine Vorstufe")
+        break
+    }
+    if p.buf == 0 { return false }
+    if s.key is .Some(_) {
+        for i in 0..least(ink.len(), p.stride * p.h.to_u64() / 4) { kova.sys.wr8(p.buf, i * 4 + 3, ink[i]) }
+    }
+    if s.known && p.icc.len() == 0 {
+        let transfer = le32(s.enc, 80)
+        let primaries: u32 = match le32(s.enc, 24) { 9 => 9, 11 => 12, _ => 1 }
+        if p.raw is .LinearF32 {
+            if primaries > 1 { recolour(p, to_709(primaries)) }
+        } else { apply_cicp(mut p, transfer, primaries, f32of(s.info, 20, false), want)? }
+    }
+    true
+}
+
+/// Chooses the pixel layout once size and colour space are known and hands the buffer over.
+fn jxl_buffer(c: u64, info: [u8], enc: [u8], known: bool, key: Option<u32>, mut ink: Vec<u8>, want: Want, mut p: Picture) needs { kova.sys.Raw, JxlLib } fails { DecodeError } {
+    let bits = le32(info, 12)
+    let float = le32(info, 16) > 0
+    let grey = le32(info, 52) == 1
+    let transfer = le32(enc, 80)
+    let primaries = le32(enc, 24)
+    p.depth = bits
+    p.may_alpha = le32(info, 60) > 0
+    // Colour spaces that CICP numbers describe are converted here, all others through their profile.
+    let named = known && (grey || primaries == 1 || primaries == 9 || primaries == 11) && (grey || le32(enc, 4) == 1) && (transfer == 13 || transfer == 1 || transfer == 8 || is_hdr(transfer))
+    if !named {
+        let n: u64 = 0
+        if JxlLib.icc_size(c, 1, mut n) == 0 && n > 0 && n < 16_777_216 {
+            let icc = kova.sys.zeros(n)
+            if JxlLib.icc(c, 1, mut icc, n) == 0 { p.icc = icc }
+        }
+    }
+    let cmyk = key is .Some(_)
+    let linear = named && transfer == 8 && !cmyk
+    let deep = bits > 8 || float || (named && !grey && (primaries != 1 || is_hdr(transfer)))
+    let at = p.alloc(le32(info, 4), le32(info, 8), if cmyk { .Cmyk8 } else if linear { .LinearF32 } else if deep { .Rgba16 } else { .Rgba8Direct }, want)?
+    p.space = if cmyk { "CMYK" } else if grey { "Graustufen" } else if le32(info, 36) == 0 { "XYB" } else { "RGB" }
+    p.variant = "$bits Bit${if float { " Fließkomma" } else { "" }} ${p.space}${if p.may_alpha { " mit Alpha" } else { "" }}, ${if le32(info, 36) == 0 { "verlustbehaftet" } else { "Originalfarben" }}"
+    let f = jxl_format(4, if cmyk { 2 } else if linear { 0 } else if deep { 3 } else { 2 })
+    if JxlLib.out(c, f, at, p.stride * p.h.to_u64()) != 0 { fail bad("libjxl nimmt den Bildspeicher nicht an") }
+    if key is .Some(i) {
+        ink = kova.sys.zeros(p.w.to_u64() * p.h.to_u64())
+        let room = ink.len()
+        if JxlLib.extra_out(c, jxl_format(1, 2), mut ink, room, i) != 0 { fail bad("libjxl liefert den Schwarzauszug nicht") }
+    }
+}

@@ -1,0 +1,125 @@
+namespace kova.codec
+
+@derive(Copy) @repr(C) pub struct Scale { num: i32, denom: i32 }
+
+pub extern service Turbo {
+    fn init(kind: i32) -> u64 = "tj3Init"
+    fn destroy(h: u64) = "tj3Destroy"
+    fn error(h: u64) -> u64 = "tj3GetErrorStr"
+    fn error_code(h: u64) -> i32 = "tj3GetErrorCode"
+    fn set(h: u64, p: i32, v: i32) -> i32 = "tj3Set"
+    fn get(h: u64, p: i32) -> i32 = "tj3Get"
+    fn header(h: u64, d: [u8]) -> i32 = "tj3DecompressHeader"
+    fn scale(h: u64, move s: Scale) -> i32 = "tj3SetScalingFactor"
+    fn decode8(h: u64, d: [u8], out: u64, pitch: i32, fmt: i32) -> i32 = "tj3Decompress8"
+    fn decode12(h: u64, d: [u8], out: u64, pitch: i32, fmt: i32) -> i32 = "tj3Decompress12"
+    fn decode16(h: u64, d: [u8], out: u64, pitch: i32, fmt: i32) -> i32 = "tj3Decompress16"
+}
+
+/// Collects EXIF, ICC and the Adobe marker in front of the first scan.
+fn jpeg_markers(d: [u8], mut p: Picture) -> bool {
+    let i: u64 = 2
+    let adobe = false
+    let parts: Vec<(u32, u64, u64)> = []
+    while i + 4 <= d.len() {
+        if d[i] != 0xFF {
+            i += 1
+            continue
+        }
+        let m = d[i + 1]
+        if m == 0xFF || m == 0 || (m >= 0xD0 && m <= 0xD8) {
+            i += if m == 0xFF { 1u64 } else { 2u64 }
+            continue
+        }
+        if m == 0xDA || m == 0xD9 { break }
+        let n = be16(d, i + 2).to_u64()
+        if n < 2 { break }
+        let body = clip(d, i + 4, n - 2)
+        if m == 0xE1 && tag(body, 0, "Exif") && p.exif.len() == 0 {
+            p.exif = copy_of(clip(body, 6, body.len()))
+            p.orient = exif(p.exif).orient
+        }
+        if m == 0xE2 && tag(body, 0, "ICC_PROFILE") && body.len() > 14 { parts.push((body[12].to_u32(), i + 18, body.len() - 14)) }
+        if m == 0xEE && tag(body, 0, "Adobe") { adobe = true }
+        if m == 0xE2 && tag(body, 0, "MPF") { p.fact("Mehrbildformat", "MPF") }
+        i += n + 2
+    }
+    for seq in 1..256u32 {
+        for (s, at, n) in parts {
+            if s == seq { p.icc.push_bytes(clip(d, at, n)) }
+        }
+        if seq.to_u64() > parts.len() { break }
+    }
+    adobe
+}
+
+pub fn jpeg(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Turbo } fails { DecodeError } {
+    p.decoder = "libjpeg-turbo"
+    p.format = "JPEG"
+    let adobe = jpeg_markers(d, mut p)
+    let h = Turbo.init(1)
+    if h == 0 { fail DecodeError { kind: .Decoder, what: "libjpeg-turbo lässt sich nicht starten" } }
+    defer Turbo.destroy(h)
+    if Turbo.header(h, d) != 0 && Turbo.error_code(h) != 0 {
+        fail bad(kova.sys.cstr_at(Turbo.error(h), 200))
+    }
+    let w = Turbo.get(h, 5)
+    let hh = Turbo.get(h, 6)
+    if w <= 0 || hh <= 0 { fail bad("JPEG ohne gültige Größe") }
+    p.src_w = w.to_u32()
+    p.src_h = hh.to_u32()
+    let precision = Turbo.get(h, 7)
+    let space = Turbo.get(h, 8)
+    let lossless = Turbo.get(h, 15) == 1
+    p.depth = precision.to_u32()
+    let sub = match Turbo.get(h, 4) { 0 => "4:4:4", 1 => "4:2:2", 2 => "4:2:0", 3 => "Graustufen", 4 => "4:4:0", 5 => "4:1:1", 6 => "4:4:1", _ => "ungewöhnliche Unterabtastung" }
+    p.variant = "${if lossless { "verlustfrei" } else if Turbo.get(h, 12) == 1 { "progressiv" } else { "sequenziell" }}, $sub${if Turbo.get(h, 14) == 1 { ", arithmetisch" } else { "" }}"
+    p.space = match space { 0 => "RGB", 1 => "YCbCr", 2 => "Graustufen", 3 => "CMYK", _ => "YCCK" }
+    // An image that needs a hundred scans is a decompression bomb, not a photo.
+    let _ = Turbo.set(h, 13, 500)
+    let ow = p.src_w
+    let oh = p.src_h
+    if want.side > 0 && !lossless && precision == 8 {
+        let long = if ow > oh { ow } else { oh }
+        let n: u32 = 8
+        while n > 1 && (long * (n - 1) + 7) / 8 >= want.side { n -= 1 }
+        // Only 1/8, 1/4 and 1/2 have fast inverse transforms.
+        let k: u32 = if n <= 1 { 1 } else if n <= 2 { 2 } else if n <= 4 { 4 } else { 8 }
+        if k < 8 && Turbo.scale(h, Scale { num: k.to_i32(), denom: 8 }) == 0 {
+            ow = (ow * k + 7) / 8
+            oh = (oh * k + 7) / 8
+            p.reduced = true
+        }
+    }
+    let rc: i32 = 0
+    if space >= 3 {
+        let at = p.alloc(ow, oh, .Cmyk8, want)?
+        rc = Turbo.decode8(h, d, at, 0, 11)
+        if !adobe { invert(at, p.stride * oh.to_u64()) }
+    } else if precision == 8 {
+        let at = p.alloc(ow, oh, .Bgra8, want)?
+        rc = Turbo.decode8(h, d, at, 0, 8)
+    } else {
+        let at = p.alloc(ow, oh, .Rgba16, want)?
+        rc = if precision <= 12 { Turbo.decode12(h, d, at, 0, 7) } else { Turbo.decode16(h, d, at, 0, 7) }
+        if precision < 16 { widen(at, p.stride * oh.to_u64(), 16 - precision.to_u32()) }
+    }
+    if rc != 0 {
+        let why = kova.sys.cstr_at(Turbo.error(h), 200)
+        if Turbo.error_code(h) != 0 { fail bad(why) }
+        p.note("Datei ist beschädigt oder unvollständig: $why")
+    }
+}
+
+fn invert(at: u64, n: u64) needs { std.Unsafe } {
+    for i in 0..n / 8 { kova.sys.wr64(at, i * 8, ~kova.sys.rd64(at, i * 8)) }
+}
+/// Samples of `16 - sh` bits to full 16 bit range.
+fn widen(at: u64, n: u64, sh: u32) needs { std.Unsafe } {
+    let low = 16 - sh
+    let back = if low > sh { low - sh } else { 0u32 }
+    for i in 0..n / 2 {
+        let v = kova.sys.rd16(at, i * 2).to_u32()
+        kova.sys.wr16(at, i * 2, ((v << sh) | (v >> back)).to_u16())
+    }
+}

@@ -1,0 +1,248 @@
+namespace kova.codec
+
+/// A GIF being played: the composed canvas and where the next block starts.
+pub struct Gif {
+    w: u32
+    h: u32
+    frames: u32
+    /// Repetitions the file asks for, 0 for ever. Without `looped` it says nothing about them.
+    loops: u32
+    looped: bool
+    pal: Vec<u32>
+    first: u64
+    at: u64
+    canvas: Vec<u8>
+    /// Canvas before the current frame, for frames that ask to be undone.
+    saved: Vec<u8> = []
+    /// Region of the last frame: x, y, w, h and how to remove it.
+    last: [u64; 4] = [0, 0, 0, 0]
+    dispose: u32 = 0
+    note: str = ""
+}
+
+fn gif_colours(d: [u8], at: u64, bits: u32) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for i in 0..2u64 << bits { v.push(0xFF00_0000 | (u8at(d, at + i * 3) << 16) | (u8at(d, at + i * 3 + 1) << 8) | u8at(d, at + i * 3 + 2)) }
+    v
+}
+fn skip_blocks(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i < d.len() && d[i] != 0 { i += d[i].to_u64() + 1 }
+    i + 1
+}
+/// Reads the header and counts frames without decoding them.
+pub fn Gif.open(d: [u8], budget: u64) -> Gif fails { DecodeError } {
+    if d.len() < 13 { fail bad("Der GIF-Kopf ist unvollständig") }
+    let w = le16(d, 6)
+    let h = le16(d, 8)
+    let f = u8at(d, 10)
+    let at: u64 = 13
+    let pal: Vec<u32> = []
+    if f & 0x80 != 0 {
+        pal = gif_colours(d, 13, f & 7)
+        at += 3 * (2u64 << (f & 7))
+    }
+    let first = at
+    let frames: u32 = 0
+    let loops: u32 = 0
+    let looped = false
+    while at < d.len() {
+        let c = d[at]
+        if c == 0x21 {
+            if u8at(d, at + 1) == 0xFF && tag(d, at + 3, "NETSCAPE2.0") && u8at(d, at + 15) == 1 {
+                loops = le16(d, at + 16)
+                looped = true
+            }
+            at = skip_blocks(d, at + 2)
+        } else if c == 0x2C {
+            if frames == 0 && (w == 0 || h == 0) {
+                w = le16(d, at + 1) + le16(d, at + 5)
+                h = le16(d, at + 3) + le16(d, at + 7)
+            }
+            frames += 1
+            let l = u8at(d, at + 9)
+            at += 10 + (if l & 0x80 != 0 { 3 * (2u64 << (l & 7)) } else { 0 })
+            at = skip_blocks(d, at + 1)
+        } else if c == 0x3B { break } else { at += 1 }
+    }
+    if frames == 0 || w == 0 || h == 0 { fail bad("GIF ohne Bild") }
+    if pyramid_bytes(w, h) > budget { fail DecodeError { kind: .Limit, what: "Das Bild mit $w x $h Bildpunkten ist zu groß" } }
+    Gif { w, h, frames, loops, looped, pal, first, at: first, canvas: kova.sys.zeros(w.to_u64() * h.to_u64() * 4) }
+}
+pub fn Gif.rewind(mut g: Gif) {
+    g.at = g.first
+    g.dispose = 0
+    g.canvas = kova.sys.zeros(g.canvas.len())
+}
+
+/// Composes the next frame on `canvas` (straight BGRA). Returns its duration in hundredths of a second.
+pub fn Gif.next(mut g: Gif, d: [u8]) -> Option<u32> {
+    let delay: u32 = 0
+    let clear: u32 = 256
+    let after: u32 = 0
+    while g.at < d.len() {
+        let at = g.at
+        let c = d[at]
+        if c == 0x3B { return .None }
+        if c == 0x21 {
+            if u8at(d, at + 1) == 0xF9 && u8at(d, at + 2) >= 4 {
+                let f = u8at(d, at + 3)
+                delay = le16(d, at + 4)
+                clear = if f & 1 != 0 { u8at(d, at + 6) } else { 256 }
+                after = (f >> 2) & 7
+            }
+            g.at = skip_blocks(d, at + 2)
+            continue
+        }
+        if c != 0x2C {
+            g.at += 1
+            continue
+        }
+        g.undo()
+        if after == 3 { g.saved = g.canvas.clone() }
+        let f = u8at(d, at + 9)
+        let body = at + 10
+        let local: Vec<u32> = []
+        if f & 0x80 != 0 {
+            local = gif_colours(d, body, f & 7)
+            body += 3 * (2u64 << (f & 7))
+        }
+        let box: [u64; 4] = [le16(d, at + 1).to_u64(), le16(d, at + 3).to_u64(), le16(d, at + 5).to_u64(), le16(d, at + 7).to_u64()]
+        let done = lzw(d, body, box, f & 0x40 != 0, if local.len() > 0 { local } else { g.pal }, clear, mut g.canvas, g.w.to_u64(), g.h.to_u64())
+        if !done { g.note = "Die Bilddaten enden vorzeitig" }
+        g.last = box
+        g.dispose = after
+        g.at = skip_blocks(d, body + 1)
+        return .Some(delay)
+    }
+    .None
+}
+fn Gif.undo(mut g: Gif) {
+    if g.dispose == 3 {
+        if g.saved.len() == g.canvas.len() { g.canvas = g.saved.clone() }
+    } else if g.dispose == 2 {
+        let w = g.w.to_u64()
+        for y in g.last[1]..least(g.last[1] + g.last[3], g.h.to_u64()) {
+            let a = least(g.last[0], w)
+            let b = least(g.last[0] + g.last[2], w)
+            for i in (y * w + a) * 4..(y * w + b) * 4 { g.canvas[i] = 0 }
+        }
+    }
+    g.dispose = 0
+}
+
+/// Unpacks one image into its box on the canvas. False when the data ends too early.
+@overflow(wrap)
+fn lzw(d: [u8], at: u64, box: [u64; 4], laced: bool, pal: [u32], clear: u32, mut o: [u8], cw: u64, ch: u64) -> bool {
+    let min = u8at(d, at)
+    if min < 1 || min > 11 { return false }
+    let top: u32 = 1u32 << min
+    let prefix: [u16; 4096] = [0; 4096]
+    let suffix: [u8; 4096] = [0; 4096]
+    let stack: [u8; 4097] = [0; 4097]
+    for i in 0..least(top.to_u64(), 4096) { suffix[i] = i.to_u8() }
+    let next = top + 2
+    let bits = min + 1
+    let old: u32 = 0xFFFF
+    let head: u8 = 0
+    let acc: u64 = 0
+    let have: u32 = 0
+    let i = at + 1
+    let left: u64 = 0
+    let x: u64 = 0
+    let y: u64 = 0
+    let pass: u64 = 0
+    let total = box[2] * box[3]
+    let done: u64 = 0
+    while done < total {
+        while have < bits {
+            if left == 0 {
+                left = u8at(d, i).to_u64()
+                i += 1
+                if left == 0 || i >= d.len() { return false }
+            }
+            acc |= u8at(d, i).to_u64() << have
+            i += 1
+            left -= 1
+            have += 8
+        }
+        let code = (acc & ((1u64 << bits) - 1)).to_u32()
+        acc = acc >> bits
+        have -= bits
+        if code == top {
+            next = top + 2
+            bits = min + 1
+            old = 0xFFFF
+            continue
+        }
+        if code == top + 1 { return false }
+        let n: u64 = 0
+        let c = code
+        if old == 0xFFFF {
+            if code >= top { return false }
+            head = code.to_u8()
+        } else if code >= next {
+            if code > next { return false }
+            stack[0] = head
+            n = 1
+            c = old
+        }
+        while c >= top {
+            if n >= 4096 { return false }
+            stack[n] = suffix[c.to_u64() & 4095]
+            n += 1
+            c = prefix[c.to_u64() & 4095].to_u32()
+        }
+        head = c.to_u8()
+        stack[n] = head
+        n += 1
+        if old != 0xFFFF && next < 4096 {
+            prefix[next.to_u64()] = old.to_u16()
+            suffix[next.to_u64()] = head
+            next += 1
+            if next == 1u32 << bits && bits < 12 { bits += 1 }
+        }
+        old = code
+        while n > 0 && done < total {
+            n -= 1
+            let v = stack[n].to_u32()
+            let px = box[0] + x
+            let py = box[1] + y
+            if v != clear && px < cw && py < ch {
+                let q = if v < pal.len() { pal[v.to_u64()] } else { 0xFF00_0000u32 }
+                let k = (py * cw + px) * 4
+                o[k] = q.to_u8()
+                o[k + 1] = (q >> 8).to_u8()
+                o[k + 2] = (q >> 16).to_u8()
+                o[k + 3] = 255
+            }
+            done += 1
+            x += 1
+            if x == box[2] {
+                x = 0
+                if laced {
+                    y += if pass == 0 { 8u64 } else { 16 >> pass }
+                    while y >= box[3] && pass < 3 {
+                        pass += 1
+                        y = 8 >> pass
+                    }
+                } else { y += 1 }
+            }
+        }
+    }
+    true
+}
+
+pub fn gif(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw } fails { DecodeError } {
+    p.decoder = "Kova GIF"
+    p.format = "GIF"
+    let g = Gif.open(d, want.budget)?
+    if g.next(d) is .None { fail bad("GIF ohne lesbares Bild") }
+    if g.note.len() > 0 { p.note(g.note) }
+    let _ = p.alloc(g.w, g.h, .Bgra8, want)?
+    let _ = kova.sys.Win.write8(p.buf, g.canvas, g.canvas.len())
+    p.may_alpha = true
+    p.frames = g.frames
+    p.space = "Palette"
+    p.variant = "${std.text.from_utf8_lossy(clip(d, 3, 3))}, ${if g.frames > 1 { "Animation mit ${g.frames} Einzelbildern" } else { "Einzelbild" }}"
+}

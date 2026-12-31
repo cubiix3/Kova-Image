@@ -1,0 +1,166 @@
+namespace kova.codec
+
+pub extern service Av {
+    fn log_level(v: i32) = "av_log_set_level"
+    fn find(@ptr name: [u8]) -> u64 = "avcodec_find_decoder_by_name"
+    fn context(codec: u64) -> u64 = "avcodec_alloc_context3"
+    fn drop_context(mut c: u64) = "avcodec_free_context"
+    fn open(c: u64, codec: u64, opts: u64) -> i32 = "avcodec_open2"
+    fn send(c: u64, pkt: u64) -> i32 = "avcodec_send_packet"
+    fn receive(c: u64, frame: u64) -> i32 = "avcodec_receive_frame"
+    fn packet() -> u64 = "av_packet_alloc"
+    fn drop_packet(mut p: u64) = "av_packet_free"
+    fn fill_packet(p: u64, n: i32) -> i32 = "av_new_packet"
+    fn frame() -> u64 = "av_frame_alloc"
+    fn drop_frame(mut f: u64) = "av_frame_free"
+    fn frame_buffer(f: u64, align: i32) -> i32 = "av_frame_get_buffer"
+    fn describe(fmt: i32) -> u64 = "av_pix_fmt_desc_get"
+    fn scaler() -> u64 = "sws_alloc_context"
+    fn drop_scaler(mut c: u64) = "sws_free_context"
+    fn scale(c: u64, dst: u64, src: u64) -> i32 = "sws_scale_frame"
+    fn colour(@ptr mut rgba: [u8], @ptr name: [u8], n: i32, log: u64) -> i32 = "av_parse_color"
+    fn error(e: i32, @ptr mut out: [u8], n: u64) -> i32 = "av_strerror"
+}
+
+// libavcodec 63, libavutil 61, 64 bit.
+const CTX_THREADS: u64 = 656
+const CTX_MAX_PIXELS: u64 = 792
+const FRAME_LINE: u64 = 64
+const FRAME_W: u64 = 104
+const FRAME_H: u64 = 108
+const FRAME_FORMAT: u64 = 116
+const PACKET_DATA: u64 = 24
+const PIX_BGRA: u32 = 28
+const PIX_RGBA64: u32 = 105
+
+fn av_text(e: i32) -> str needs { Av } {
+    let b = kova.sys.zeros(128)
+    let _ = Av.error(e, mut b, 127)
+    std.text.from_utf8_lossy(clip(b, 0, std.bytes.find_byte(b, 0, 128, 0)))
+}
+
+/// Decodes one file as one packet with the FFmpeg decoder `name`.
+pub fn ffmpeg(d: [u8], name: str, want: Want, mut p: Picture) needs { kova.sys.Raw, Av, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "FFmpeg ($name)"
+    Av.log_level(- 8)
+    let codec = Av.find(kova.sys.ansi(name))
+    if codec == 0 { fail DecodeError { kind: .Decoder, what: "FFmpeg enthält den Decoder $name nicht" } }
+    if d.len() > 0x7FFF_0000 { fail DecodeError { kind: .Limit, what: "Die Datei ist für FFmpeg zu groß" } }
+    let ctx = Av.context(codec)
+    defer Av.drop_context(mut ctx)
+    let pkt = Av.packet()
+    defer Av.drop_packet(mut pkt)
+    let frame = Av.frame()
+    defer Av.drop_frame(mut frame)
+    if ctx == 0 || pkt == 0 || frame == 0 || Av.fill_packet(pkt, d.len().to_i32()) < 0 { fail DecodeError { kind: .Limit, what: "Für FFmpeg ist kein Speicher frei" } }
+    let _ = kova.sys.Win.memcpy(kova.sys.rd64(pkt, PACKET_DATA), addr(d), d.len())
+    kova.sys.wr32(ctx, CTX_THREADS, 1)
+    kova.sys.wr64(ctx, CTX_MAX_PIXELS, want.budget / 4)
+    let rc = Av.open(ctx, codec, 0)
+    if rc >= 0 { rc = Av.send(ctx, pkt) }
+    if rc >= 0 {
+        rc = Av.receive(ctx, frame)
+        if rc == - 11 {
+            let _ = Av.send(ctx, 0)
+            rc = Av.receive(ctx, frame)
+        }
+    }
+    if rc < 0 { fail bad("FFmpeg: ${av_text(rc)}") }
+    if name.eq("photocd") {
+        p.orient = [1u32, 8, 3, 6][(u8at(d, 72) & 3).to_u64()]
+        photo_ycc(frame, want, mut p)?
+        return
+    }
+    frame_pixels(frame, want, mut p)?
+}
+
+/// Photo CD keeps highlights above white, so luma has its own scale. FFmpeg hands out luma as stored
+/// and chroma moved to a middle of 128, but names the matrix of ordinary video.
+fn photo_ycc(f: u64, want: Want, mut p: Picture) needs { kova.sys.Raw, std.tasks.Tasks } fails { DecodeError } {
+    let (w, h) = (kova.sys.rd32(f, FRAME_W), kova.sys.rd32(f, FRAME_H))
+    p.space = "PhotoYCC"
+    let at = p.alloc(w, h, .Bgra8, want)?
+    let row = p.stride
+    let plane: [u64; 3] = [kova.sys.rd64(f, 0), kova.sys.rd64(f, 8), kova.sys.rd64(f, 16)]
+    let line: [u64; 3] = [kova.sys.rd32(f, FRAME_LINE).to_u64(), kova.sys.rd32(f, FRAME_LINE + 4).to_u64(), kova.sys.rd32(f, FRAME_LINE + 8).to_u64()]
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let l = kova.sys.rd8(plane[0], y * line[0] + x).to_f32() * 1.3584
+            let u = kova.sys.rd8(plane[1], y / 2 * line[1] + x / 2).to_f32() - 128.0
+            let v = kova.sys.rd8(plane[2], y / 2 * line[2] + x / 2).to_f32() - 128.0
+            let r = (l + 1.8215 * v + 0.5).to_u8().to_u32()
+            let g = (l - 0.4303 * u - 0.9271 * v + 0.5).to_u8().to_u32()
+            let b = (l + 2.2179 * u + 0.5).to_u8().to_u32()
+            kova.sys.wr32(at, y * row + x * 4, 0xFF00_0000 | (r << 16) | (g << 8) | b)
+        }
+    }
+}
+
+/// Copies a decoded frame into the picture. Layouts with whole samples are read exactly;
+/// swscale only converts YUV and the packed odd ones.
+fn frame_pixels(f: u64, want: Want, mut p: Picture) needs { kova.sys.Raw, Av, Px, std.tasks.Tasks } fails { DecodeError } {
+    let w = kova.sys.rd32(f, FRAME_W)
+    let h = kova.sys.rd32(f, FRAME_H)
+    let fmt = kova.sys.rdi32(f, FRAME_FORMAT)
+    let desc = Av.describe(fmt)
+    if desc == 0 || w == 0 || h == 0 { fail bad("FFmpeg lieferte kein Bild") }
+    let flags = kova.sys.rd64(desc, 16)
+    let n = kova.sys.rd8(desc, 8).to_u32()
+    let depth = kova.sys.rd32(desc, 40)
+    let float = flags & 512 != 0
+    p.depth = depth
+    p.may_alpha = flags & (128 | 2) != 0
+    if p.variant.len() == 0 { p.variant = "${depth} Bit, ${kova.sys.cstr_at(kova.sys.rd64(desc, 0), 40)}" }
+    let st = kova.sys.rdi32(f, FRAME_LINE)
+    let rows = h.to_u64()
+    if (flags & 2 != 0 || fmt == 9 || fmt == 10) && st > 0 {
+        let _ = p.alloc(w, h, .Bgra8, want)?
+        let pal: Vec<u32> = []
+        if fmt == 9 { pal = [0xFFFF_FFFF, 0xFF00_0000] } else if fmt == 10 { pal = [0xFF00_0000, 0xFFFF_FFFF] } else {
+            for i in 0..256u64 { pal.push(kova.sys.rd32(kova.sys.rd64(f, 8), i * 4)) }
+        }
+        let r = Rows { op: .Index, w, h, st: st.to_u64(), bits: if flags & 2 != 0 { 8 } else { 1 } }
+        paint(p.buf, p.stride, kova.sys.rd64(f, 0), st.to_u64() * rows, pal, r, want.threads)
+        return
+    }
+    let grey = n <= 2
+    let plain = (flags & 32 != 0 || grey) && flags & (4 | 8 | 256) == 0 && depth >= 8 && kova.sys.rd32(desc, 36) == 0 && st > 0
+    if plain {
+        let raw: Raw = if float { .LinearF32 } else if depth > 8 { .Rgba16 } else { .Bgra8 }
+        let at = p.alloc(w, h, raw, want)?
+        let out: u32 = if float { 16 } else if depth > 8 { 8 } else { 4 }
+        let full: f32 = if float { 1.0 } else if depth > 8 { 65535.0 / ((1u64 << depth.to_u64()) - 1).to_f32() } else { 1.0 }
+        let kind: Num = if float { if depth == 16 { .F16 } else { .F32 } } else if depth > 16 { .U32 } else if depth > 8 { .U16 } else { .U8 }
+        let alpha = flags & 128 != 0
+        for c in 0..4u32 {
+            // Component descriptors are plane, step, offset, shift, depth.
+            let i = if grey { if c == 3 { 1u32 } else { 0 } } else { c }
+            let have = c < 3 || alpha
+            let q = 24 + (if have { i } else { 0 }).to_u64() * 20
+            let plane = kova.sys.rd32(desc, q).to_u64()
+            let line = kova.sys.rdi32(f, FRAME_LINE + plane * 4)
+            if line <= 0 { fail bad("FFmpeg lieferte eine ungültige Zeilenlänge") }
+            let a: [u32; 4] = [KEEP, KEEP, KEEP, KEEP]
+            a[c.to_u64()] = if have { kova.sys.rd32(desc, q + 8) } else { ABSENT }
+            let r = Rows {
+                op: .Samples, w, h, st: line.to_u64(), step: kova.sys.rd32(desc, q + 4), kind, big: (flags & 1).to_u32(), out, a,
+                k: [full, full, full, full], b: [0.0, 0.0, 0.0, if have { 0.0 } else if float { 1.0 } else if depth > 8 { 65535.0 } else { 255.0 }]
+            }
+            paint(at, p.stride, kova.sys.rd64(f, plane * 8), line.to_u64() * rows, [], r, want.threads)
+        }
+        return
+    }
+    let deep = depth > 8
+    let at = p.alloc(w, h, if deep { .Rgba16 } else { .Bgra8 }, want)?
+    let out = Av.frame()
+    defer Av.drop_frame(mut out)
+    let sws = Av.scaler()
+    defer Av.drop_scaler(mut sws)
+    kova.sys.wr32(out, FRAME_W, w)
+    kova.sys.wr32(out, FRAME_H, h)
+    kova.sys.wr32(out, FRAME_FORMAT, if deep { PIX_RGBA64 } else { PIX_BGRA })
+    if Av.frame_buffer(out, 0) < 0 || Av.scale(sws, out, f) < 0 { fail bad("FFmpeg kann das Pixelformat nicht umwandeln") }
+    let src = kova.sys.rd64(out, 0)
+    let line = kova.sys.rd32(out, FRAME_LINE).to_u64()
+    for y in 0..rows { let _ = kova.sys.Win.memcpy(at + y * p.stride, src + y * line, p.stride) }
+}

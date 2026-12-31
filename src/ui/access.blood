@@ -1,0 +1,299 @@
+namespace kova.ui
+
+// Screen readers and automation tools see the window through IAccessible. Every clickable
+// area of the last frame is one child; child 0 is the window itself.
+
+pub extern service Acc {
+    fn result(@ptr iid: [u8], w: u64, obj: u64) -> i64 = "LresultFromObject"
+    fn standard(h: u64, id: i32, @ptr iid: [u8], mut out: u64) -> i32 = "CreateStdAccessibleObject"
+    fn bstr(@ptr s: [u16], n: u32) -> u64 = "SysAllocStringLen"
+    fn event(ev: u32, h: u64, id: i32, child: i32) = "NotifyWinEvent"
+    @c_symbol("kova_acc_query") fn query() -> std.ffi.CFn<u64>
+    @c_symbol("kova_acc_ref") fn hold() -> std.ffi.CFn<u64>
+    @c_symbol("kova_acc_none") fn none() -> std.ffi.CFn<u64>
+    @c_symbol("kova_acc_parent") fn parent() -> std.ffi.CFn<u64>
+    @c_symbol("kova_acc_count") fn count() -> std.ffi.CFn<u64>
+    @c_symbol("kova_acc_name") fn name() -> std.ffi.CFn<u64>
+    @c_symbol("kova_acc_value") fn value() -> std.ffi.CFn<u64>
+    @c_symbol("kova_acc_role") fn role() -> std.ffi.CFn<u64>
+    @c_symbol("kova_acc_state") fn state() -> std.ffi.CFn<u64>
+    @c_symbol("kova_acc_focus") fn focus() -> std.ffi.CFn<u64>
+    @c_symbol("kova_acc_action") fn action() -> std.ffi.CFn<u64>
+    @c_symbol("kova_acc_place") fn place() -> std.ffi.CFn<u64>
+    @c_symbol("kova_acc_hit") fn hit() -> std.ffi.CFn<u64>
+    @c_symbol("kova_acc_press") fn press() -> std.ffi.CFn<u64>
+}
+
+const FOLDS: [str; 8] = ["Datei", "Kamera", "Farbkanäle", "Weitere Angaben", "Pixel", "Kanäle", "Textur", "Hinweise"]
+const IID: str = "618736e0-3c3d-11cf-810c-00aa00389b71"
+
+/// Answers WM_GETOBJECT. The object is a table, the window and nothing else, and lives as long as the process.
+fn accessible(mut keep: u64, hwnd: u64, w: u64) -> i64 needs { kova.sys.Raw, Acc } {
+    if keep == 0 {
+        keep = kova.sys.Win.valloc(0, 4096, 0x3000, 4)
+        if keep == 0 { return 0 }
+        kova.sys.wr64(keep, 0, keep + 16)
+        kova.sys.wr64(keep, 8, hwnd)
+        let none = Acc.none().raw()
+        for i in 0..28u64 { kova.sys.wr64(keep, 16 + i * 8, none) }
+        let own: [(u64, u64); 15] = [
+            (0u64, Acc.query().raw()), (1u64, Acc.hold().raw()), (2u64, Acc.hold().raw()), (7u64, Acc.parent().raw()), (8u64, Acc.count().raw())
+            (10u64, Acc.name().raw()), (11u64, Acc.value().raw()), (13u64, Acc.role().raw()), (14u64, Acc.state().raw()), (17u64, none)
+            (18u64, Acc.focus().raw()), (20u64, Acc.action().raw()), (22u64, Acc.place().raw()), (24u64, Acc.hit().raw()), (25u64, Acc.press().raw())
+        ]
+        for (i, f) in own { kova.sys.wr64(keep, 16 + i * 8, f) }
+    }
+    Acc.result(kova.sys.guid(IID), w, keep)
+}
+
+/// Clickable areas a reader should know. An open menu or dialog hides what lies below it.
+fn App.nodes(a: App) -> Vec<u64> {
+    let from: u64 = 0
+    if !(a.dlg is .Closed) || a.popup is .Some(_) { for i in 0..a.hits.len() { if a.hits[i].act is .Panel { from = i } } }
+    let v: Vec<u64> = []
+    for i in from..a.hits.len() { if a.hits[i].b.h > 0.0 && !(a.hits[i].act is .Panel | .Nothing | .Edge) { v.push(i) } }
+    v
+}
+fn App.node(a: App, child: u32) -> Option<Hit> {
+    let v = a.nodes()
+    if child == 0 || child.to_u64() > v.len() { return .None }
+    .Some(a.hits[v[child.to_u64() - 1]])
+}
+fn App.item(a: App, level: u32, i: u32) -> Option<(str, bool, bool)> {
+    if a.popup is .Some(p) {
+        let l = if level == 0 { p.items } else if p.open >= 0 { p.items[p.open.to_u64()].sub } else { [] }
+        if i.to_u64() < l.len() { return .Some((l[i.to_u64()].label.clone(), l[i.to_u64()].on, l[i.to_u64()].check)) }
+    }
+    .None
+}
+fn App.spoken(a: App, child: u32) -> str needs { kova.sys.Raw } {
+    let h = match a.node(child) {
+        .Some(v) => v
+        .None => return if a.want.path.len() > 0 { "Kova Image, ${name_of(a.want.path)}" } else { "Kova Image" }
+    }
+    let titles: [str; 5] = ["Datei", "Ansicht", "Bild", "Werkzeuge", "Hilfe"]
+    let tip = if h.tip > 0 { a.tips[h.tip.to_u64() - 1].clone() } else { "" }
+    match h.act {
+        .Run(c) => cmd_name(c)
+        .Title(n) => titles[n.to_u64()].clone()
+        .Item(l, i) => (a.item(l, i) ?? ("", false, false)).0
+        .Film(i) => a.list.name(i)
+        .Crumb(_) => name_of(tip)
+        .Tab(n) => if n == 0 { "Bildinfo" } else { "Inspektor" }
+        .Fold(n) => if n == 1 && a.tab == 1 { "Technik" } else { FOLDS[n.to_u64()].clone() }
+        .Row(i) => if i.to_u64() < a.rows.len() { "${a.labels[i.to_u64()]}: ${a.rows[i.to_u64()]}" } else { tip }
+        .Put(i, _) | .Slide(i) | .Choose(i) => if tip.len() > 0 { "${a.set.list[i.to_u64()].label}, $tip" } else { a.set.list[i.to_u64()].label.clone() }
+        .Group(i) => GROUPS[i.to_u64()].clone()
+        .Key(i) => "Kürzel für ${COMMANDS[i.to_u64()].name}"
+        .Button(n) => match n { 0 => if a.dlg is .Rename | .Delete { "Abbrechen" } else { "Schließen" }, 1 => if a.dlg is .Rename { "Umbenennen" } else { "Verschieben" }, _ => "Angaben kopieren" }
+        .Favorite(i) => if i.to_u64() < a.favorites.len() { name_of(a.favorites[i.to_u64()]) } else { "" }
+        .Field => "Neuer Name"
+        .Picture => if a.want.path.len() > 0 { "Bild ${name_of(a.want.path)}" } else { "Bildfläche" }
+        .Seek => "Position"
+        .Volume => "Lautstärke"
+        .Minimize => "Minimieren"
+        .Maximize => "Maximieren"
+        .Close => "Schließen"
+        .ZoomMenu => "Zoomstufe"
+        .SpeedMenu => "Geschwindigkeit"
+        .HistMode => "Histogramm"
+        .SwatchCopy => "Farbe kopieren"
+        _ => tip
+    }
+}
+fn App.stated(a: App, child: u32) -> str needs { kova.sys.Raw } {
+    let act = match a.node(child) { .Some(v) => v.act, .None => return "" }
+    match act {
+        .ZoomMenu => "${(a.scale() * 100.0).round().to_u32()} %"
+        .SpeedMenu => trim_number(a.player.rate)
+        .Seek => "${time_text(a.player.pos)} von ${time_text(a.player.duration)}"
+        .Picture => if a.player.on && a.player.title.len() > 0 { "${a.player.title}, ${a.player.artist}" } else { "" }
+        .Volume => "${a.set.get("volume")}"
+        .Field => a.field.text()
+        .Slide(i) => "${a.set.list[i.to_u64()].value}"
+        .Choose(i) => match a.set.list[i.to_u64()].kind { .Pick(l) => l[a.set.list[i.to_u64()].value.to_u64()].1.clone(), _ => "" }
+        .Key(i) => a.set.keys_of(COMMANDS[i.to_u64()])
+        _ => ""
+    }
+}
+fn App.role_of(a: App, act: Act) -> u32 {
+    match act {
+        .Title(_) | .Item(_, _) | .Favorite(_) => 12
+        .Film(_) | .Group(_) => 34
+        .Tab(_) => 37
+        .Picture | .HistMode => 40
+        .Row(_) => 41
+        .Field => 42
+        .Put(i, _) => if a.set.list[i.to_u64()].kind is .Toggle { 44 } else { 43 }
+        .Choose(_) | .ZoomMenu | .SpeedMenu => 46
+        .Slide(_) | .Seek | .Volume => 51
+        _ => 43
+    }
+}
+fn App.flags(a: App, child: u32) -> u32 {
+    let h = match a.node(child) { .Some(v) => v, .None => return 0x10_0000 }
+    let s: u32 = if h.focus { 0x10_0000 } else { 0 }
+    if a.kbd && a.focus == h.act { s |= 4 }
+    let marked = match h.act {
+        .Put(i, _) => a.set.list[i.to_u64()].kind is .Toggle && a.set.list[i.to_u64()].value != 0
+        .Item(l, i) => (a.item(l, i) ?? ("", false, false)).2
+        _ => false
+    }
+    if marked { s |= 0x10 }
+    let chosen = match h.act { .Tab(n) => a.tab == n, .Film(i) => a.index == i.to_i64(), .Group(i) => a.group == i, _ => false }
+    if chosen { s |= 2 }
+    let off = match h.act { .Item(l, i) => !(a.item(l, i) ?? ("", true, false)).1, .Run(_) => !h.focus, _ => false }
+    if off { s |= 1 }
+    s
+}
+
+/// The app state behind an accessible object, or 0 while the window is going away.
+fn state_at(this: u64) -> u64 needs { kova.sys.Raw } { kova.sys.Win.get_long(kova.sys.rd64(this, 8), -21) }
+/// VARIANT arguments arrive as an address on x64.
+fn child_of(v: u64) -> u32 needs { kova.sys.Raw } { if kova.sys.rd16(v, 0) == 3 { kova.sys.rd32(v, 8) } else { 0u32 } }
+fn number_out(out: u64, v: u32) needs { kova.sys.Raw } {
+    kova.sys.wr64(out, 0, 3)
+    kova.sys.wr64(out, 8, v.to_u64())
+}
+fn text_out(out: u64, s: str) -> i32 needs { kova.sys.Raw, Acc } {
+    kova.sys.wr64(out, 0, 0)
+    if s.len() == 0 { return 1 }
+    let w = kova.sys.wide(s)
+    kova.sys.wr64(out, 0, Acc.bstr(w, (w.len() - 1).to_u32()))
+    0
+}
+
+@c_fn("kova_acc_query")
+fn acc_query(this: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com } {
+        let ids: [str; 3] = ["00000000-0000-0000-c000-000000000046", "00020400-0000-0000-c000-000000000046", IID]
+        let a = kova.sys.rd64(iid, 0)
+        let b = kova.sys.rd64(iid, 8)
+        for s in ids {
+            let g = kova.sys.guid(s)
+            if kova.codec.le64(g, 0) == a && kova.codec.le64(g, 8) == b {
+                kova.sys.wr64(out, 0, this)
+                return 0
+            }
+        }
+        kova.sys.wr64(out, 0, 0)
+        -2_147_467_262
+    }
+}
+@c_fn("kova_acc_ref")
+fn acc_ref(this: u64) -> u32 { 1 }
+@c_fn("kova_acc_none")
+fn acc_none(this: u64) -> i32 { -2_147_352_573 }
+@c_fn("kova_acc_parent")
+fn acc_parent(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, Acc } {
+        let p: u64 = 0
+        let r = Acc.standard(kova.sys.rd64(this, 8), 0, kova.sys.guid(IID), mut p)
+        kova.sys.wr64(out, 0, p)
+        r
+    }
+}
+@c_fn("kova_acc_count")
+fn acc_count(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com } {
+        let n = std.hot.try_with_box_mut<App, u64>(state_at(this)) { mut a => a.nodes().len() } ?? 0
+        kova.sys.wr32(out, 0, n.to_u32())
+        0
+    }
+}
+@c_fn("kova_acc_name")
+fn acc_name(this: u64, child: u64, out: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, Acc } {
+        let c = child_of(child)
+        let s = std.hot.try_with_box_mut<App, str>(state_at(this)) { mut a => a.spoken(c) } ?? ""
+        text_out(out, s)
+    }
+}
+@c_fn("kova_acc_value")
+fn acc_value(this: u64, child: u64, out: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, Acc } {
+        let c = child_of(child)
+        let s = std.hot.try_with_box_mut<App, str>(state_at(this)) { mut a => a.stated(c) } ?? ""
+        text_out(out, s)
+    }
+}
+@c_fn("kova_acc_role")
+fn acc_role(this: u64, child: u64, out: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com } {
+        let c = child_of(child)
+        let r = std.hot.try_with_box_mut<App, u32>(state_at(this)) { mut a => if a.node(c) is .Some(h) { a.role_of(h.act) } else { 10 } } ?? 10
+        number_out(out, r)
+        0
+    }
+}
+@c_fn("kova_acc_state")
+fn acc_state(this: u64, child: u64, out: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com } {
+        let c = child_of(child)
+        number_out(out, std.hot.try_with_box_mut<App, u32>(state_at(this)) { mut a => a.flags(c) } ?? 0)
+        0
+    }
+}
+@c_fn("kova_acc_focus")
+fn acc_focus(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com } {
+        number_out(out, std.hot.try_with_box_mut<App, u32>(state_at(this)) { mut a => a.focused() } ?? 0)
+        0
+    }
+}
+fn App.focused(a: App) -> u32 {
+    let v = a.nodes()
+    if a.popup is .Some(p) {
+        let act: Act = if p.open >= 0 && p.sub_hot >= 0 { .Item(1, p.sub_hot.to_u32()) } else if p.hot >= 0 { .Item(0, p.hot.to_u32()) } else { .Nothing }
+        for i in 0..v.len() { if a.hits[v[i]].act == act { return (i + 1).to_u32() } }
+        return 0
+    }
+    if a.kbd { for i in 0..v.len() { if a.hits[v[i]].act == a.focus { return (i + 1).to_u32() } } }
+    0
+}
+@c_fn("kova_acc_action")
+fn acc_action(this: u64, child: u64, out: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, Acc } { text_out(out, if child_of(child) == 0 { "" } else { "Drücken" }) }
+}
+@c_fn("kova_acc_place")
+fn acc_place(this: u64, x: u64, y: u64, w: u64, h: u64, child: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com } {
+        let c = child_of(child)
+        let b = std.hot.try_with_box_mut<App, Box4>(state_at(this)) { mut a => if a.node(c) is .Some(n) { n.b } else { at(0.0, 0.0, a.w, a.h) } } ?? at(0.0, 0.0, 0.0, 0.0)
+        let p = kova.sys.Point { x: 0, y: 0 }
+        let _ = kova.sys.Win.client_to_screen(kova.sys.rd64(this, 8), mut p)
+        kova.sys.wri32(x, 0, p.x + b.x.to_i32())
+        kova.sys.wri32(y, 0, p.y + b.y.to_i32())
+        kova.sys.wri32(w, 0, b.w.to_i32())
+        kova.sys.wri32(h, 0, b.h.to_i32())
+        0
+    }
+}
+@c_fn("kova_acc_hit")
+fn acc_hit(this: u64, x: i32, y: i32, out: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com } {
+        let p = kova.sys.Point { x, y }
+        let _ = kova.sys.Win.screen_to_client(kova.sys.rd64(this, 8), mut p)
+        let n = std.hot.try_with_box_mut<App, u32>(state_at(this)) { mut a =>
+            let v = a.nodes()
+            let r: u32 = 0
+            for i in 0..v.len() { if a.hits[v[i]].b.has(p.x.to_f32(), p.y.to_f32()) { r = (i + 1).to_u32() } }
+            r
+        } ?? 0
+        number_out(out, n)
+        0
+    }
+}
+@c_fn("kova_acc_press")
+fn acc_press(this: u64, child: u64) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, D3d, Sym, kova.image.Kern, Acc, kova.shell.Ops, kova.shell.Registry } {
+        let c = child_of(child)
+        let raw = state_at(this)
+        let done = std.hot.try_with_box_mut<App, bool>(raw) { mut a => if a.node(c) is .Some(h) {
+            a.activate(h.act)
+            true
+        } else { false } } ?? false
+        outer_work(raw)
+        if done { 0 } else { -2_147_024_809 }
+    }
+}

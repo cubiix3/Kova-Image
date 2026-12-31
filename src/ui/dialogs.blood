@@ -1,0 +1,315 @@
+namespace kova.ui
+
+const FORMATS: [(str, str); 12] = [
+    ("Fotos", "JPEG, PNG, WebP, AVIF, HEIC, JPEG XL, JPEG 2000, JPEG XR, TIFF, BMP, GIF, ICO, CUR, ICNS")
+    ("Animationen", "GIF, APNG, WebP, AVIF, JPEG XL")
+    ("RAW", "CR2, CR3, NEF, NRW, ARW, SR2, DNG, ORF, RW2, RAF, PEF, RWL und weitere über LibRaw")
+    ("Texturen", "DDS (BC1 bis BC7, HDR, Mips, Cubemaps, Arrays), TGA, KTX, KTX2, PVR")
+    ("Produktion", "PSD, PSB, XCF, ORA, KRA, OpenEXR, Radiance HDR, PFM, FITS")
+    ("Vektor", "SVG und SVGZ ohne Skripte und ohne externe Inhalte")
+    ("Einfache Formate", "PNM, PAM, PCX, XBM, XPM, QOI, Farbfeld")
+    ("Video", "MP4, M4V, MOV, MKV, WebM, AVI, MPEG, WMV")
+    ("Audio", "MP3, M4A, M4B, AAC, WAV, FLAC, WMA, Ogg, Opus")
+    ("Erkennung", "Kova Image erkennt Dateien am Inhalt. Falsche oder fehlende Endungen stören nicht.")
+    ("Sicherheit", "Jede Datei wird in einem eigenen Prozess mit eingeschränkten Rechten decodiert.")
+    ("Farbtiefe", "Bilder mit mehr als 8 Bit und HDR werden für den Bildschirm umgerechnet.")
+]
+
+fn App.sheet(mut a: App, w: f32, h: f32, name: str) -> Box4 needs { Ui } {
+    a.g.fill(at(0.0, 0.0, a.w, a.h), 0x000000, 0.45)
+    let _ = a.area(at(0.0, 0.0, a.w, a.h), .Panel, "", false)
+    let mw = a.w - a.u(32.0)
+    let mh = a.h - a.u(32.0)
+    let sw = if a.u(w) < mw { a.u(w) } else { mw }
+    let sh = if a.u(h) < mh { a.u(h) } else { mh }
+    let b = at(((a.w - sw) / 2.0).round(), ((a.h - sh) / 2.0).round(), sw, sh)
+    a.g.round(b, a.u(8.0), SIDE)
+    a.g.border(b, a.u(8.0), BORDER, a.u(1.0))
+    let _ = a.g.text(name, at(b.x + a.u(24.0), b.y + a.u(8.0), b.w - a.u(90.0), a.u(44.0)), TB, TEXT)
+    let c = at(b.r() - a.u(48.0), b.y + a.u(10.0), a.u(38.0), a.u(38.0))
+    let st = a.area(c, .Button(0), "Schließen")
+    a.shade(c, st, a.u(4.0))
+    a.g.icon(.Close, c, 16.0, TEXT, 1.5)
+    a.ring(c, .Button(0))
+    b
+}
+
+fn App.paint_dialog(mut a: App) needs { Ui } {
+    match a.dlg {
+        .Closed => {}
+        .Settings => a.paint_settings()
+        .Rename => {
+            let b = a.sheet(560.0, 206.0, "Umbenennen")
+            let q = at(b.x + a.u(24.0), b.y + a.u(68.0), b.w - a.u(48.0), a.u(40.0))
+            a.paint_field(q)
+            a.foot(b, "Umbenennen")
+        }
+        .Delete => {
+            let b = a.sheet(560.0, 200.0, "In den Papierkorb verschieben?")
+            let _ = a.g.paragraph("${name_of(a.want.path)} wird in den Papierkorb verschoben. Strg+Z holt die Datei zurück.", at(b.x + a.u(24.0), b.y + a.u(62.0), b.w - a.u(48.0), 0.0), T14, TEXT2)
+            a.foot(b, "Verschieben")
+        }
+        .Error => a.paint_error()
+        .Message => {
+            let text = a.message_more.clone()
+            let h = a.g.measure_wrapped(text, T14, a.u(512.0)) / a.g.k
+            let b = a.sheet(560.0, 146.0 + h, a.message.clone())
+            let _ = a.g.paragraph(text, at(b.x + a.u(24.0), b.y + a.u(62.0), b.w - a.u(48.0), 0.0), T14, TEXT2)
+            a.flat(at(b.r() - a.u(134.0), b.b() - a.u(56.0), a.u(110.0), a.u(36.0)), "OK", .Button(0), true, true)
+        }
+    }
+}
+fn App.foot(mut a: App, b: Box4, go: str) needs { Ui } {
+    a.flat(at(b.r() - a.u(270.0), b.b() - a.u(56.0), a.u(118.0), a.u(36.0)), "Abbrechen", .Button(0), false, true)
+    a.flat(at(b.r() - a.u(144.0), b.b() - a.u(56.0), a.u(120.0), a.u(36.0)), go, .Button(1), true, true)
+}
+fn App.paint_field(mut a: App, q: Box4) needs { Ui } {
+    a.g.round(q, a.u(4.0), 0x121316)
+    a.g.border(q, a.u(4.0), ACCENT, a.u(1.4))
+    let _ = a.area(q, .Field, "", false)
+    let room = q.w - a.u(24.0)
+    let full = a.field.text()
+    let head = std.utf16.utf16_to_utf8_lossy(a.field.t[0..a.field.at])
+    let caret = a.g.measure(head, T15)
+    if caret - a.field.x > room { a.field.x = caret - room }
+    if caret < a.field.x { a.field.x = caret }
+    let x = q.x + a.u(12.0) - a.field.x
+    a.g.clip(at(q.x + a.u(10.0), q.y, room + a.u(4.0), q.h))
+    let (s, e) = a.field.span()
+    if s != e {
+        let from = a.g.measure(std.utf16.utf16_to_utf8_lossy(a.field.t[0..s]), T15)
+        let to = a.g.measure(std.utf16.utf16_to_utf8_lossy(a.field.t[0..e]), T15)
+        a.g.fill(at(x + from, q.y + a.u(8.0), to - from, q.h - a.u(16.0)), 0x245A80)
+    }
+    let w = a.g.measure(full, T15)
+    let _ = a.g.text(full, at(x, q.y, w + 2.0, q.h), T15, TEXT)
+    a.g.fill(at((x + caret).round(), q.y + a.u(9.0), a.u(1.4), q.h - a.u(18.0)), TEXT)
+    a.g.unclip()
+}
+/// Caret position for a click into the text field.
+pub fn App.field_at(mut a: App, mx: f32) -> u64 needs { Ui } {
+    let left: f32 = 0.0
+    for h in a.hits { if h.act is .Field { left = h.b.x } }
+    let x = mx - left - a.u(12.0) + a.field.x
+    let best: u64 = 0
+    let near: f32 = 1.0e9
+    for i in 0..a.field.t.len() + 1 {
+        let w = a.g.measure(std.utf16.utf16_to_utf8_lossy(a.field.t[0..i]), T15)
+        if (w - x).abs() < near {
+            near = (w - x).abs()
+            best = i
+        }
+    }
+    best
+}
+
+/// One plain sentence for the picture area. The decoder's own words stay in the details.
+fn fault_text(k: u32, what: str) -> str {
+    match k {
+        0 => "Dieses Dateiformat kennt Kova Image nicht"
+        1 => "Diese Variante des Formats wird nicht unterstützt"
+        2 => "Die Datei ist beschädigt oder unvollständig"
+        4 => "Der Decoder ist an dieser Datei gescheitert"
+        _ => what.clone()
+    }
+}
+pub fn fault_name(k: u32) -> str {
+    match k { 0 => "Unbekanntes Format", 1 => "Nicht unterstützte Variante", 2 => "Beschädigte Datei", 3 => "Grenze überschritten", 4 => "Fehler im Decoder", 5 => "Abgebrochen", _ => "Lesefehler" }
+}
+fn App.paint_error(mut a: App) needs { Ui } {
+    let i = a.cur()
+    if i >= a.shots.len() {
+        a.dlg = .Closed
+        return
+    }
+    let b = a.sheet(680.0, 430.0, "Datei konnte nicht angezeigt werden")
+    let y = b.y + a.u(62.0)
+    let (k, what) = match a.shots[i].fault { .Some(f) => (f.0, f.1.clone()), .None => (6u32, "") }
+    let lines: Vec<(str, str)> = [("Datei", a.shots[i].key.path.clone()), ("Fehlerart", fault_name(k)), ("Ursache", what), ("Format", a.shots[i].format.clone()), ("Decoder", a.shots[i].decoder.clone())]
+    for n in a.shots[i].notes { lines.push(("Versuch", n.clone())) }
+    a.g.clip(at(b.x, y, b.w, b.h - a.u(130.0)))
+    for (l, v) in lines {
+        if v.len() == 0 { continue }
+        let _ = a.g.text(l, at(b.x + a.u(24.0), y, a.u(110.0), a.u(26.0)), T14, OFF)
+        let h = a.g.paragraph(v, at(b.x + a.u(140.0), y + a.u(3.0), b.w - a.u(168.0), 0.0), T14, TEXT)
+        y += h + a.u(10.0)
+    }
+    a.g.unclip()
+    a.flat(at(b.r() - a.u(340.0), b.b() - a.u(56.0), a.u(190.0), a.u(36.0)), "Angaben kopieren", .Button(2), false, true)
+    a.flat(at(b.r() - a.u(140.0), b.b() - a.u(56.0), a.u(116.0), a.u(36.0)), "Schließen", .Button(0), true, true)
+}
+
+fn App.paint_settings(mut a: App) needs { Ui } {
+    let b = a.sheet(1040.0, 760.0, "Einstellungen")
+    let nav = at(b.x + a.u(12.0), b.y + a.u(58.0), a.u(212.0), b.h - a.u(70.0))
+    let step = if a.u(38.0) * 16.0 > nav.h { nav.h / 16.0 } else { a.u(38.0) }
+    for i in 0..16u32 {
+        let q = at(nav.x, nav.y + step * i.to_f32(), nav.w, step - a.u(2.0))
+        let act: Act = .Group(i)
+        let st = a.area(q, act)
+        if a.group == i {
+            a.g.round(q, a.u(4.0), SELECT)
+            a.g.round(at(q.x, q.y + a.u(8.0), a.u(3.0), q.h - a.u(16.0)), a.u(1.5), ACCENT)
+        } else { a.shade(q, st, a.u(4.0)) }
+        let _ = a.g.text(GROUPS[i.to_u64()], at(q.x + a.u(14.0), q.y, q.w - a.u(18.0), q.h), T14, TEXT)
+        a.ring(q, act)
+    }
+    a.g.fill(at(nav.r() + a.u(10.0), b.y + a.u(58.0), a.u(1.0), b.h - a.u(70.0)), SEP_SIDE)
+    let body = at(nav.r() + a.u(30.0), b.y + a.u(58.0), b.r() - nav.r() - a.u(54.0), b.h - a.u(126.0))
+    a.scroll = limit(a.scroll, 0.0, a.scroll_max)
+    a.g.clip(body)
+    let from = a.hits.len()
+    let y = body.y - a.scroll
+    let end = a.paint_group(at(body.x, y, body.w, body.h))
+    a.g.unclip()
+    // Rows that are scrolled out of the panel cannot be clicked.
+    for i in from..a.hits.len() {
+        let h = a.hits[i].b
+        let t = if h.y < body.y { body.y } else { h.y }
+        let d = if h.b() > body.b() { body.b() } else { h.b() }
+        a.hits[i].b = at(h.x, t, h.w, if d > t { d - t } else { 0.0 })
+    }
+    let tall = end - y
+    a.scroll_max = if tall > body.h { tall - body.h } else { 0.0 }
+    if a.scroll_max > 0.0 {
+        let h = body.h * body.h / tall
+        a.g.round(at(b.r() - a.u(12.0), body.y + (body.h - h) * a.scroll / a.scroll_max, a.u(4.0), h), a.u(2.0), 0x4A4F56)
+    }
+    a.flat(at(b.r() - a.u(210.0), b.b() - a.u(54.0), a.u(186.0), a.u(36.0)), "Alles zurücksetzen", .Run(.ResetAll), false, true)
+}
+fn App.paint_group(mut a: App, b: Box4) -> f32 needs { Ui } {
+    let y = b.y
+    if a.group == 12 { return a.paint_keys(b) }
+    if a.group == 15 { return a.paint_about(b) }
+    if a.group == 4 || a.group == 14 {
+        if a.group == 14 {
+            y += a.g.paragraph("Kova Image baut keine Netzwerkverbindungen auf, sendet keine Nutzungsdaten und legt keinen Verlauf geöffneter Dateien an. Gespeichert werden nur Einstellungen, Fensterposition und Favoriten.", at(b.x, y + a.u(4.0), b.w, 0.0), T14, TEXT2) + a.u(18.0)
+        }
+    }
+    for i in 0..a.set.list.len() {
+        if a.set.list[i].group == a.group { y = a.paint_option(i, at(b.x, y, b.w, 0.0)) }
+    }
+    if a.group == 4 {
+        y += a.u(10.0)
+        for (k, v) in FORMATS {
+            let _ = a.g.text(k, at(b.x, y, a.u(150.0), a.u(26.0)), T14, TEXT)
+            y += a.g.paragraph(v, at(b.x + a.u(160.0), y + a.u(3.0), b.w - a.u(160.0), 0.0), T14, TEXT2) + a.u(12.0)
+        }
+    }
+    if a.group == 11 {
+        let total: u64 = 0
+        for s in a.shots { total += s.bytes }
+        let _ = a.g.text("Belegt: ${a.shots.len()} Bilder mit ${size_text(total)}, ${a.thumbs.len()} Vorschaubilder", at(b.x, y, b.w, a.u(40.0)), T14, TEXT2)
+        a.flat(at(b.x, y + a.u(44.0), a.u(180.0), a.u(36.0)), "Cache leeren", .Run(.ClearCache), false, true)
+        y += a.u(90.0)
+    }
+    if a.group == 14 {
+        a.flat(at(b.x, y + a.u(10.0), a.u(290.0), a.u(36.0)), "Favoriten und Zustand löschen", .Run(.Forget), false, true)
+        y += a.u(56.0)
+    }
+    if a.group == 13 {
+        y = a.paint_pair(b, y, "Dateizuordnung", "Kova Image erscheint unter Öffnen mit und in den Standard-Apps. Bestehende Zuordnungen bleiben unverändert.", .RegisterFiles, .UnregisterFiles)
+        y = a.paint_pair(b, y, "Vorschaubilder im Explorer", "Zeigt Vorschaubilder für Formate, die Windows nicht kennt.", .RegisterThumbs, .UnregisterThumbs)
+        y = a.paint_pair(b, y, "Kontextmenü im Explorer", "Fügt Dateien und Ordnern den Eintrag Mit Kova Image öffnen hinzu.", .RegisterMenu, .UnregisterMenu)
+        a.flat(at(b.x, y + a.u(6.0), a.u(290.0), a.u(36.0)), "Standard-Apps in Windows öffnen", .Run(.DefaultApps), false, true)
+        y += a.u(50.0)
+    }
+    y
+}
+fn App.paint_pair(mut a: App, b: Box4, y: f32, name: str, help: str, on: Cmd, off: Cmd) -> f32 needs { Ui } {
+    let _ = a.g.text(name, at(b.x, y, b.w, a.u(28.0)), T15, TEXT)
+    let h = a.g.paragraph(help, at(b.x, y + a.u(28.0), b.w, 0.0), T13, OFF)
+    let z = y + a.u(36.0) + h
+    a.flat(at(b.x, z, a.u(140.0), a.u(36.0)), "Einrichten", .Run(on), false, true)
+    a.flat(at(b.x + a.u(150.0), z, a.u(140.0), a.u(36.0)), "Entfernen", .Run(off), false, true)
+    z + a.u(58.0)
+}
+fn App.paint_option(mut a: App, i: u64, b: Box4) -> f32 needs { Ui } {
+    let label = a.set.list[i].label.clone()
+    let help = a.set.list[i].help.clone()
+    let v = a.set.list[i].value
+    let cw = a.u(236.0)
+    let lw = b.w - cw - a.u(50.0)
+    let hh = if help.len() > 0 { a.g.measure_wrapped(help, T13, lw) } else { 0.0 }
+    let h = a.u(52.0) + hh
+    let _ = a.g.text(label, at(b.x, b.y, lw, a.u(48.0)), T14, TEXT)
+    if hh > 0.0 { let _ = a.g.paragraph(help, at(b.x, b.y + a.u(38.0), lw, 0.0), T13, OFF) }
+    let right = b.r() - a.u(8.0)
+    let n = i.to_u32()
+    if v != a.set.list[i].first && !(a.set.list[i].kind is .Toggle) {
+        let q = at(right - cw - a.u(38.0), b.y + a.u(8.0), a.u(32.0), a.u(32.0))
+        let first = a.set.list[i].first
+        let act: Act = .Put(n, first)
+        let st = a.area(q, act, "Zurücksetzen")
+        a.shade(q, st, a.u(4.0))
+        a.g.icon(.Reset, q, 16.0, TEXT2, 1.6)
+        a.ring(q, act)
+    }
+    let kind: u32 = match a.set.list[i].kind { .Toggle => 0, .Pick(_) => 1, .Range(_, _, _, _) => 2 }
+    if kind == 0 {
+        let q = at(right - a.u(44.0), b.y + a.u(13.0), a.u(44.0), a.u(23.0))
+        let act: Act = .Put(n, 1 - v)
+        let st = a.area(at(b.x, b.y, b.w, a.u(48.0)), act)
+        let r = q.h / 2.0
+        if v != 0 { a.g.round(q, r, ACCENT) } else {
+            a.g.round(q, r, if st > 0 { HOVER } else { BAR })
+            a.g.border(q, r, 0x6A7078, a.u(1.4))
+        }
+        a.g.disc(if v != 0 { q.r() - r } else { q.x + r }, q.y + r, a.u(6.5), if v != 0 { 0x101114 } else { TEXT2 })
+        a.ring(q.inset(- a.u(3.0)), act)
+    } else if kind == 1 {
+        let q = at(right - cw, b.y + a.u(6.0), cw, a.u(36.0))
+        let st = a.area(q, .Choose(n))
+        a.g.round(q, a.u(4.0), if st > 0 { HOVER } else { BAR })
+        a.g.border(q, a.u(4.0), BORDER, a.u(1.0))
+        let t = match a.set.list[i].kind { .Pick(l) => l[v.to_u64()].1.clone(), _ => "" }
+        let _ = a.g.text(t, at(q.x + a.u(12.0), q.y, q.w - a.u(44.0), q.h), T14, TEXT)
+        a.g.icon(.Down, at(q.r() - a.u(32.0), q.y, a.u(24.0), q.h), 12.0, TEXT2, 1.5)
+        a.ring(q, .Choose(n))
+    } else {
+        let (lo, hi, unit) = match a.set.list[i].kind { .Range(x, y, _, u) => (x, y, u.clone()), _ => (0i32, 1i32, "") }
+        let q = at(right - cw, b.y + a.u(8.0), cw - a.u(64.0), a.u(32.0))
+        a.track(q, .Slide(n), (v - lo).to_f32() / (hi - lo).to_f32())
+        let _ = a.g.text("$v $unit", at(q.r(), q.y, a.u(64.0), q.h), T14, TEXT2, .Right)
+        if a.set.list[i].key == "custom_b" {
+            a.g.light = false
+            a.g.round(at(b.x + a.u(180.0), b.y + a.u(12.0), a.u(60.0), a.u(24.0)), a.u(3.0), custom(a.set))
+            a.g.light = a.light
+        }
+    }
+    a.g.fill(at(b.x, b.y + h - a.u(2.0), b.w - a.u(8.0), a.u(1.0)), 0x24262A)
+    b.y + h
+}
+fn custom(s: Settings) -> u32 { (s.get("custom_r").to_u32() << 16) | (s.get("custom_g").to_u32() << 8) | s.get("custom_b").to_u32() }
+
+fn App.paint_keys(mut a: App, b: Box4) -> f32 needs { Ui } {
+    let y = b.y + a.g.paragraph("Kürzel anklicken und die neue Taste drücken. Entf löscht das Kürzel, Esc bricht ab.", at(b.x, b.y + a.u(2.0), b.w, 0.0), T13, OFF) + a.u(12.0)
+    for i in 0..COMMANDS.len() {
+        let c = COMMANDS[i]
+        let q = at(b.r() - a.u(268.0), y + a.u(3.0), a.u(260.0), a.u(32.0))
+        if q.b() > 0.0 && q.y < a.h {
+            let _ = a.g.text(c.name, at(b.x, y, b.w - a.u(320.0), a.u(38.0)), T14, TEXT)
+            let act: Act = .Key(i.to_u32())
+            let st = a.area(q, act)
+            let wait = a.capture_key == i.to_i32()
+            a.g.round(q, a.u(4.0), if wait { SELECT } else if st > 0 { HOVER } else { BAR })
+            a.g.border(q, a.u(4.0), if wait { ACCENT } else { BORDER }, a.u(1.0))
+            let t = if wait { "Taste drücken" } else { a.set.keys_of(c) }
+            let _ = a.g.text(t, at(q.x + a.u(10.0), q.y, q.w - a.u(20.0), q.h), T13, if wait { TEXT } else { TEXT2 }, .Center)
+            a.ring(q, act)
+        }
+        y += a.u(38.0)
+    }
+    y
+}
+const PARTS: str = "libjpeg-turbo, libspng, libwebp, libavif, dav1d, libheif, libde265, libjxl, LibRaw, OpenJPEG, OpenEXR, Little CMS, libtiff, KTX-Software, bcdec, resvg, FFmpeg, zlib-ng, Zstandard"
+fn App.paint_about(mut a: App, b: Box4) -> f32 needs { Ui } {
+    a.logo(at(b.x, b.y + a.u(6.0), a.u(66.0), a.u(64.0)))
+    let _ = a.g.text("Kova Image", at(b.x + a.u(88.0), b.y, b.w, a.u(42.0)), TH, TEXT)
+    let _ = a.g.text("Version $VERSION, geschrieben in Blood", at(b.x + a.u(88.0), b.y + a.u(40.0), b.w, a.u(28.0)), T14, TEXT2)
+    let y = b.y + a.u(92.0)
+    let texts: [str; 4] = ["Bildbetrachter für Windows. Kein Netzwerk, keine Telemetrie, kein Hintergrunddienst.", "Lizenz: MIT oder Apache 2.0. Die Lizenzen der Bibliotheken liegen im Ordner licenses neben dem Programm.", "Bibliotheken: $PARTS", "Grafik: ${a.renderer()} auf ${a.g.adapter}"]
+    for t in texts { y += a.g.paragraph(t, at(b.x, y, b.w - a.u(8.0), 0.0), T14, TEXT2) + a.u(14.0) }
+    y
+}
+pub const VERSION: str = "1.0.0"

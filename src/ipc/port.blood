@@ -1,0 +1,157 @@
+namespace kova.ipc
+
+/// One control section per worker process. Offsets in bytes:
+///   0 magic   4 live stamp (UI writes)   12 quit   16 request pending
+///  20 replies written   24 replies read   32.. eight frame slot states (0 free, 1 in use by the UI)
+///  4096 request (length, bytes)   262144 + i * 131072 reply slots (length, bytes)
+pub const SIZE: u64 = 2_359_296
+pub const MAGIC: u32 = 0x4B4F_5641
+const REQ: u64 = 4096
+const REQ_MAX: u64 = 253_952
+const REP: u64 = 262_144
+const REP_MAX: u64 = 131_072
+const SLOTS: u32 = 16
+
+/// Worker side of a control section.
+@derive(Copy)
+pub struct Port { base: u64, ev_req: u64, ev_rep: u64, ev_ack: u64, parent: u64 }
+
+/// The next request, or `.None` after `ms`. Ends the process when the parent is gone.
+pub fn Port.next(p: Port, ms: u32) -> Option<Vec<u8>> needs { kova.sys.Raw } {
+    let r = p.poll()
+    if r is .Some(_) { return r }
+    if ms == 0 { return .None }
+    let hs: Vec<u64> = [p.ev_req, p.parent]
+    if kova.sys.Win.wait_many(2, hs, 0, ms) == 1 { kova.sys.Win.exit_process(0) }
+    p.poll()
+}
+/// Takes a waiting request without blocking.
+pub fn Port.poll(p: Port) -> Option<Vec<u8>> needs { kova.sys.Raw } {
+    if kova.sys.rd32(p.base, 12) != 0 { kova.sys.Win.exit_process(0) }
+    if kova.sys.rd32(p.base, 16) == 0 { return .None }
+    let n = kova.sys.rd32(p.base, REQ).to_u64()
+    let v = kova.sys.bytes_at(p.base + REQ + 4, if n < REQ_MAX { n } else { 0u64 })
+    kova.sys.wr32(p.base, 16, 0)
+    .Some(move v)
+}
+/// True when a request is waiting, so a long job can stop early.
+pub fn Port.pending(p: Port) -> bool needs { std.Unsafe } { kova.sys.rd32(p.base, 16) != 0 || kova.sys.rd32(p.base, 12) != 0 }
+/// Kind of the waiting request without taking it, 0 when there is none. Counts a quit as STOP.
+pub fn Port.peek(p: Port) -> u32 needs { std.Unsafe } {
+    if kova.sys.rd32(p.base, 12) != 0 { return STOP }
+    if kova.sys.rd32(p.base, 16) == 0 { 0 } else { kova.sys.rd32(p.base, REQ + 4) }
+}
+pub fn Port.live(p: Port) -> u32 needs { std.Unsafe } { kova.sys.rd32(p.base, 4) }
+
+/// Queues a reply. Waits while the UI is 16 replies behind; gives up when a new request comes in.
+pub fn Port.reply(p: Port, m: [u8]) -> bool needs { kova.sys.Raw } {
+    if m.len() + 4 > REP_MAX { return false }
+    loop {
+        let head = kova.sys.rd32(p.base, 20)
+        if head.wrapping_sub(kova.sys.rd32(p.base, 24)) < SLOTS {
+            let at = REP + (head % SLOTS).to_u64() * REP_MAX
+            kova.sys.wr32(p.base, at, m.len().to_u32())
+            let _ = kova.sys.Win.write8(p.base + at + 4, m, m.len())
+            kova.sys.wr32(p.base, 20, head.wrapping_add(1))
+            let _ = kova.sys.Win.set_event(p.ev_rep)
+            return true
+        }
+        if p.pending() { return false }
+        let hs: Vec<u64> = [p.ev_ack, p.ev_req, p.parent]
+        if kova.sys.Win.wait_many(3, hs, 0, 1000) == 2 { kova.sys.Win.exit_process(0) }
+    }
+}
+/// State of frame slot `i`. The worker sets it to 1 before it announces a frame, the UI clears it.
+pub fn Port.slot_busy(p: Port, i: u64) -> bool needs { std.Unsafe } { kova.sys.rd32(p.base, 32 + i * 4) != 0 }
+pub fn Port.slot_take(p: Port, i: u64) needs { std.Unsafe } { kova.sys.wr32(p.base, 32 + i * 4, 1) }
+
+/// UI side helpers over the same section.
+pub fn post(base: u64, ev_req: u64, m: [u8]) -> bool needs { kova.sys.Raw } {
+    if m.len() > REQ_MAX || kova.sys.rd32(base, 16) != 0 { return false }
+    kova.sys.wr32(base, REQ, m.len().to_u32())
+    let _ = kova.sys.Win.write8(base + REQ + 4, m, m.len())
+    kova.sys.wr32(base, 16, 1)
+    let _ = kova.sys.Win.set_event(ev_req)
+    true
+}
+pub fn take(base: u64, ev_ack: u64) -> Option<Vec<u8>> needs { kova.sys.Raw } {
+    let tail = kova.sys.rd32(base, 24)
+    if tail == kova.sys.rd32(base, 20) { return .None }
+    let at = REP + (tail % SLOTS).to_u64() * REP_MAX
+    let n = kova.sys.rd32(base, at).to_u64()
+    let v = kova.sys.bytes_at(base + at + 4, if n + 4 <= REP_MAX { n } else { 0u64 })
+    kova.sys.wr32(base, 24, tail.wrapping_add(1))
+    let _ = kova.sys.Win.set_event(ev_ack)
+    .Some(move v)
+}
+pub fn slot_free(base: u64, ev_ack: u64, i: u64) needs { kova.sys.Raw } {
+    kova.sys.wr32(base, 32 + i * 4, 0)
+    let _ = kova.sys.Win.set_event(ev_ack)
+}
+
+/// Fields of a message in the order both sides agree on.
+pub struct Out { b: Vec<u8> = [] }
+pub fn Out.u(mut o: Out, v: u32) { o.b.push_u32_le(v) }
+pub fn Out.q(mut o: Out, v: u64) { o.b.push_u64_le(v) }
+pub fn Out.f(mut o: Out, v: f64) { o.b.push_u64_le(v.to_bits()) }
+pub fn Out.s(mut o: Out, v: str) {
+    o.b.push_u32_le(v.len().to_u32())
+    o.b.push_bytes(std.bytes.of_str(v))
+}
+/// Reads that answer zero or an empty text once the message is used up.
+pub struct In { b: Vec<u8>, at: u64 = 0 }
+pub fn In.u(mut i: In) -> u32 {
+    let v = kova.codec.le32(i.b, i.at)
+    i.at += 4
+    v
+}
+pub fn In.q(mut i: In) -> u64 {
+    let v = kova.codec.le64(i.b, i.at)
+    i.at += 8
+    v
+}
+pub fn In.f(mut i: In) -> f64 { std.f64.from_bits(i.q()) }
+pub fn In.s(mut i: In) -> str {
+    let n = i.u().to_u64()
+    let r = std.text.from_utf8_lossy(kova.codec.clip(i.b, i.at, n))
+    i.at += n
+    r
+}
+
+/// Requests. Every message starts with its kind and the stamp it belongs to.
+pub const VIEW: u32 = 1
+pub const THUMB: u32 = 2
+pub const SCAN: u32 = 3
+pub const PLAY: u32 = 4
+/// To a running player.
+pub const PAUSE: u32 = 10
+pub const SEEK: u32 = 11
+pub const VOLUME: u32 = 12
+pub const LOOP: u32 = 13
+pub const STEP: u32 = 14
+pub const RATE: u32 = 15
+pub const STOP: u32 = 16
+
+/// Replies.
+pub const PICTURE: u32 = 101
+pub const FAILED: u32 = 102
+pub const FOLDER: u32 = 103
+pub const MEDIA: u32 = 104
+pub const POOL: u32 = 105
+pub const FRAME: u32 = 106
+pub const STATE: u32 = 107
+
+test "messages keep their fields and end in zeros" {
+    let o = Out {}
+    o.u(7)
+    o.s("Größe")
+    o.q(1 << 40)
+    o.f(0.5)
+    let i = In { b: o.b.clone() }
+    assert i.u() == 7
+    assert i.s() == "Größe"
+    assert i.q() == 1 << 40
+    assert i.f() == 0.5
+    assert i.u() == 0
+    assert i.s() == ""
+}

@@ -1,0 +1,159 @@
+namespace kova.media
+
+extern service SoundCom {
+    @indirect fn endpoint(fp: u64, this: u64, flow: u32, role: u32, mut out: u64) -> i32
+    @indirect fn activate(fp: u64, this: u64, @ptr iid: [u8], ctx: u32, params: u64, mut out: u64) -> i32
+    @indirect fn init(fp: u64, this: u64, share: u32, flags: u32, span: i64, period: i64, @ptr fmt: [u8], session: u64) -> i32
+    @indirect fn position(fp: u64, this: u64, mut pos: u64, mut at: u64) -> i32
+    @indirect fn buffer(fp: u64, this: u64, n: u32, mut out: u64) -> i32
+    @indirect fn done(fp: u64, this: u64, n: u32, flags: u32) -> i32
+}
+
+/// The default sound device in shared mode, stereo float at the mixer's own rate.
+struct Sound {
+    devices: u64 = 0
+    client: u64 = 0
+    render: u64 = 0
+    clock: u64 = 0
+    /// Signalled whenever the device took samples.
+    event: u64 = 0
+    hz: u32 = 0
+    freq: u64 = 1
+    gain: f32 = 0.0
+    /// COM object that learns about a new default device: method table, flag, event to set.
+    watch: u64 = 0
+}
+
+fn Sound.new(wake: u64) -> Sound needs { kova.sys.Raw, Os, Calls } {
+    let s = Sound { event: Os.create_event(0, 0, 0, 0) }
+    let _ = kova.sys.Win.co_init(0, 0)
+    let _ = kova.sys.Win.co_create(kova.sys.guid("bcde0395-e52f-467c-8e3d-c4579291692e"), 0, 1, kova.sys.guid("a95664d2-9614-4f35-a746-de8db63617e6"), mut s.devices)
+    if s.devices != 0 {
+        let m = kova.sys.Win.valloc(0, 4096, 0x3000, 4)
+        let table: Vec<u64> = [Calls.notify_query().raw(), Calls.notify_count().raw(), Calls.notify_count().raw(), Calls.notify_other().raw(), Calls.notify_other().raw(), Calls.notify_other().raw(), Calls.notify_default().raw(), Calls.notify_other().raw()]
+        for i in 0..table.len() { kova.sys.wr64(m, 64 + i * 8, table[i]) }
+        kova.sys.wr64(m, 0, m + 64)
+        kova.sys.wr64(m, 16, wake)
+        s.watch = m
+        let _ = kova.sys.Com.call_u(kova.sys.slot(s.devices, 6), s.devices, m)
+    }
+    s
+}
+@c_fn("kv_notify_query")
+fn notify_query(this: u64, _iid: u64, out: u64) -> i32 {
+    // Only ever asked for IUnknown and IMMNotificationClient, which share the method table.
+    provide { std.Unsafe } { kova.sys.wr64(out, 0, this) }
+    0
+}
+@c_fn("kv_notify_count")
+fn notify_count(_this: u64) -> u32 { 1 }
+@c_fn("kv_notify_other")
+fn notify_other(_this: u64, _a: u64, _b: u64) -> i32 { 0 }
+@c_fn("kv_notify_default")
+fn notify_default(this: u64, flow: u32, role: u32, _id: u64) -> i32 {
+    if flow == 0 && role == 1 {
+        provide { std.Unsafe, kova.sys.Win } {
+            kova.sys.wr32(this, 8, 1)
+            let _ = kova.sys.Win.set_event(kova.sys.rd64(this, 16))
+        }
+    }
+    0
+}
+/// True once after the default device changed.
+fn Sound.changed(s: Sound) -> bool needs { std.Unsafe } {
+    if s.watch == 0 || kova.sys.rd32(s.watch, 8) == 0 { return false }
+    kova.sys.wr32(s.watch, 8, 0)
+    true
+}
+
+/// Opens the default device. False without one.
+fn Sound.open(mut s: Sound) -> bool needs { kova.sys.Raw, SoundCom } {
+    s.shut()
+    if s.devices == 0 { return false }
+    let dev: u64 = 0
+    if SoundCom.endpoint(kova.sys.slot(s.devices, 4), s.devices, 0, 1, mut dev) < 0 { return false }
+    let _ = SoundCom.activate(kova.sys.slot(dev, 3), dev, kova.sys.guid("1cb9ad4c-dbfa-4c32-b178-c2f568a703b2"), 1, 0, mut s.client)
+    kova.sys.release(mut dev)
+    if s.client == 0 { return false }
+    let c = s.client
+    let mix: u64 = 0
+    if kova.sys.Com.get(kova.sys.slot(c, 8), c, mut mix) < 0 { return false }
+    s.hz = kova.sys.rd32(mix, 4)
+    kova.sys.Win.co_free(mix)
+    let f: Vec<u8> = []
+    f.push_bytes([3, 0, 2, 0])
+    f.push_u32_le(s.hz)
+    f.push_u32_le(s.hz * 8)
+    f.push_bytes([8, 0, 32, 0, 0, 0])
+    // Event driven, let Windows convert to the real channel layout, keep our session out of the volume store.
+    let ok = SoundCom.init(kova.sys.slot(c, 3), c, 0, 0x880C_0000, 1_000_000, 0, f, 0) >= 0
+        && kova.sys.Com.call_u(kova.sys.slot(c, 13), c, s.event) >= 0
+        && kova.sys.Com.get_iid(kova.sys.slot(c, 14), c, kova.sys.guid("f294acfc-3146-4483-a7bf-addca7c260e2"), mut s.render) >= 0
+        && kova.sys.Com.get_iid(kova.sys.slot(c, 14), c, kova.sys.guid("cd63314f-3fba-4a1b-812c-ef96358728e7"), mut s.clock) >= 0
+        && kova.sys.Com.get(kova.sys.slot(s.clock, 3), s.clock, mut s.freq) >= 0
+    if !ok { s.shut() }
+    ok
+}
+fn Sound.live(s: Sound) -> bool { s.clock != 0 }
+fn Sound.shut(mut s: Sound) needs { kova.sys.Raw } {
+    kova.sys.release(mut s.clock)
+    kova.sys.release(mut s.render)
+    kova.sys.release(mut s.client)
+}
+fn Sound.close(mut s: Sound) needs { kova.sys.Raw } {
+    s.shut()
+    if s.watch != 0 { let _ = kova.sys.Com.call_u(kova.sys.slot(s.devices, 7), s.devices, s.watch) }
+    kova.sys.release(mut s.devices)
+    if s.watch != 0 { let _ = kova.sys.Win.vfree(s.watch, 0, 0x8000) }
+    let _ = kova.sys.Win.close(s.event)
+}
+fn Sound.start(s: Sound) -> bool needs { kova.sys.Raw } { kova.sys.Com.call(kova.sys.slot(s.client, 10), s.client) >= 0 }
+fn Sound.stop(s: Sound) needs { kova.sys.Raw } { if s.live() { let _ = kova.sys.Com.call(kova.sys.slot(s.client, 11), s.client) } }
+/// Forgets everything that was handed over; the position starts at 0 again.
+fn Sound.flush(mut s: Sound) needs { kova.sys.Raw } {
+    if !s.live() { return }
+    s.stop()
+    let _ = kova.sys.Com.call(kova.sys.slot(s.client, 12), s.client)
+    s.gain = 0.0
+}
+
+/// Seconds heard since the last flush and when that was, in `seconds()`. `.None` once the device is gone.
+fn Sound.heard(s: Sound) -> Option<(f64, f64)> needs { kova.sys.Raw, SoundCom } {
+    let pos: u64 = 0
+    let at: u64 = 0
+    if SoundCom.position(kova.sys.slot(s.clock, 4), s.clock, mut pos, mut at) < 0 { return .None }
+    .Some((pos.to_f64() / s.freq.to_f64(), at.to_f64() / 10_000_000.0))
+}
+
+/// Tops the device up to 50 ms from the ring, so a new volume is heard quickly. False once the device is gone.
+fn Sound.feed(mut s: Sound, l: Link, volume: f32) -> bool needs { kova.sys.Raw, SoundCom, Os } {
+    let pad: u32 = 0
+    if kova.sys.Com.get_u32(kova.sys.slot(s.client, 6), s.client, mut pad) < 0 { return false }
+    let goal = s.hz / 20
+    if pad >= goal { return true }
+    let c = l.get()
+    let have = c.written - c.taken
+    // Behind the end silence keeps the clock going until the last sample was heard.
+    let quiet = have == 0 && c.eof != 0
+    let n = if quiet { goal - pad } else { min(have, (goal - pad).to_u64()).to_u32() }
+    if n == 0 { return true }
+    let out: u64 = 0
+    if SoundCom.buffer(kova.sys.slot(s.render, 3), s.render, n, mut out) < 0 { return false }
+    if !quiet {
+        // Full scale in 10 ms, short enough to feel instant and long enough not to click.
+        let step = 100.0 / s.hz.to_f32()
+        for i in 0..n.to_u64() {
+            let d = volume - s.gain
+            s.gain += if d > step { step } else if d < - step { - step } else { d }
+            let at = l.ring + ((c.taken + i) % RING) * 8
+            kova.sys.wrf32(out, i * 8, kova.sys.rdf32(at, 0) * s.gain)
+            kova.sys.wrf32(out, i * 8 + 4, kova.sys.rdf32(at, 4) * s.gain)
+        }
+    }
+    let _ = SoundCom.done(kova.sys.slot(s.render, 4), s.render, n, if quiet { 2 } else { 0 })
+    if !quiet {
+        l.edit { mut o => o.taken += n.to_u64() }
+        let _ = kova.sys.Win.set_event(l.ev_dec)
+    }
+    true
+}

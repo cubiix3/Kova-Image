@@ -1,0 +1,98 @@
+namespace kova.worker
+
+struct Entry { name: Vec<u16>, size: u64, time: u64 }
+
+/// Extensions the folder view offers. Opening a file never looks at its name.
+pub const KNOWN: str = " jpg jpeg jpe jfif jif png apng gif bmp dib webp tif tiff ico cur icns svg svgz avif avifs heic heif hif jxl jp2 j2k j2c jpf jpx jxr wdp hdp qoi psd psb exr hdr rgbe pfm fits fit fts xcf ora kra cr2 cr3 crw nef nrw arw sr2 srf srw dng orf rw2 raf pef rwl 3fr iiq erf kdc dcr mrw x3f mef dds tga targa icb vda vst ktx ktx2 pvr pnm ppm pgm pbm pam pcx xbm xpm ff iff lbm ilbm rgb rgba bw sun phm pgx wbmp cin jls ani pcd jpc xwd jph sgi ras dpx mp4 m4v mov mkv webm avi mpg mpeg ts wmv mp3 m4a m4b aac wav flac wma ogg oga opus "
+
+fn known(name: [u16]) -> bool {
+    let dot = name.len()
+    while dot > 0 && name[dot - 1] != 46 { dot -= 1 }
+    let n = name.len() - dot
+    if dot == 0 || n == 0 || n > 5 { return false }
+    let key = " "
+    for i in dot..name.len() {
+        let c = name[i]
+        if c > 127 { return false }
+        let b = c.to_u8()
+        key.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    key.push(" ")
+    KNOWN.contains(key)
+}
+
+/// Lists the media files of a folder. `order`: 0 name, 1 date, 2 size; +16 descending; +32 plain instead of natural names.
+fn scan(port: kova.ipc.Port, stamp: u32, folder: str, order: u32) needs { Services } {
+    let data = kova.sys.zeros(592)
+    let list: Vec<Entry> = []
+    let sep = if folder.ends_with("\\") { "" } else { "\\" }
+    let f = kova.sys.Win.find_first(kova.sys.long_path("$folder$sep*"), 1, mut data, 0, 0, 2)
+    let code: u32 = 0
+    if f == 0xFFFF_FFFF_FFFF_FFFF {
+        code = kova.sys.Win.last_error()
+    } else {
+        loop {
+            if kova.codec.le32(data, 0) & 0x10 == 0 {
+                let name: Vec<u16> = []
+                let i: u64 = 44
+                while i < 564 && kova.codec.le16(data, i) != 0 {
+                    name.push(kova.codec.le16(data, i).to_u16())
+                    i += 2
+                }
+                if known(name) {
+                    list.push(Entry { name, size: (kova.codec.le32(data, 28).to_u64() << 32) | kova.codec.le32(data, 32).to_u64(), time: kova.codec.le64(data, 20) })
+                }
+            }
+            if port.live() != stamp { break }
+            if kova.sys.Win.find_next(f, mut data) == 0 { break }
+        }
+        let _ = kova.sys.Win.find_close(f)
+    }
+    for e in mut list { e.name.push(0) }
+    let by = order & 15
+    let plain = order & 32 != 0
+    list.sort_by { a, b =>
+        let first = match by { 1 => a.time.cmp(b.time), 2 => a.size.cmp(b.size), _ => Ordering.Equal }
+        if first is .Equal { names(a.name, b.name, plain) } else { first }
+    }
+    if order & 16 != 0 { list.reverse() }
+    // Table of (name offset, length, size, time) followed by the names.
+    let chars: u64 = 0
+    for e in list { chars += e.name.len() }
+    let bytes = 24 * list.len() + chars * 2 + 8
+    let s = kova.sys.Win.create_mapping(0xFFFF_FFFF_FFFF_FFFF, 0, 4, 0, bytes.to_u32(), 0)
+    let at = kova.sys.Win.map_view(s, 6, 0, 0, 0)
+    if at == 0 { return }
+    let to = 24 * list.len()
+    for i in 0..list.len() {
+        let e = list[i]
+        kova.sys.wr32(at, i * 24, to.to_u32())
+        kova.sys.wr32(at, i * 24 + 4, (e.name.len() - 1).to_u32())
+        kova.sys.wr64(at, i * 24 + 8, e.size)
+        kova.sys.wr64(at, i * 24 + 16, e.time)
+        let _ = kova.sys.Win.memcpy(at + to, kova.sys.Win.addr16(e.name, 0, 0), e.name.len() * 2)
+        to += e.name.len() * 2
+    }
+    let _ = kova.sys.Win.unmap_view(at)
+    let o = kova.ipc.Out {}
+    o.u(kova.ipc.FOLDER)
+    o.u(stamp)
+    o.q(s)
+    o.u(list.len().to_u32())
+    o.u(code)
+    if !port.reply(o.b) { let _ = kova.sys.Win.close(s) }
+}
+fn names(a: [u16], b: [u16], plain: bool) -> Ordering needs { kova.sys.Win } {
+    if plain {
+        let n = if a.len() < b.len() { a.len() } else { b.len() }
+        for i in 0..n {
+            let x = fold(a[i])
+            let y = fold(b[i])
+            if x != y { return x.cmp(y) }
+        }
+        return a.len().cmp(b.len())
+    }
+    let c = kova.sys.Win.compare_logical(a, b)
+    if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+}
+fn fold(c: u16) -> u16 { if c >= 65 && c <= 90 { c + 32 } else { c } }

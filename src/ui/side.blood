@@ -1,0 +1,394 @@
+namespace kova.ui
+
+const CAMERA: [str; 16] = ["Kamera", "Hersteller", "Modell", "Objektiv", "Brennweite", "Kleinbild", "Blende", "Belichtung", "ISO", "Korrektur", "Programm", "Messung", "Blitz", "Weißabgleich", "Aufnahme", "Standort"]
+
+fn App.head(mut a: App, y: f32, fold: u32, name: str) -> f32 needs { Ui } {
+    let b = a.l.side
+    a.g.fill(at(b.x + a.u(13.0), y, b.w - a.u(26.0), a.u(1.0)), SEP_SIDE)
+    let q = at(b.x + a.u(8.0), y + a.u(4.0), b.w - a.u(16.0), a.u(33.0))
+    let st = a.area(q, .Fold(fold))
+    a.shade(q, st, a.u(4.0))
+    let open = a.folds[fold.to_u64()]
+    a.g.icon(if open { .Down } else { .Right }, at(b.x + a.u(12.0), y + a.u(1.0), a.u(18.0), a.u(40.0)), 14.0, TEXT, 1.6)
+    let _ = a.g.text(name, at(b.x + a.u(40.0), y, b.w - a.u(60.0), a.u(40.0)), TB, TEXT)
+    a.ring(q, .Fold(fold))
+    if open { y + a.u(40.0) } else { y + a.u(44.0) }
+}
+fn App.row(mut a: App, y: f32, label: str, value: str) -> f32 needs { Ui } {
+    let b = a.l.side
+    let h = a.u(28.2)
+    if y + h < b.y || y > b.b() { return y + h }
+    let i = a.rows.len().to_u32()
+    a.rows.push(value.clone())
+    a.labels.push(label.clone())
+    let q = at(b.x + a.u(20.0), y, b.w - a.u(34.0), h)
+    let lw = a.g.measure(label, TS)
+    let vx = b.x + a.u(27.0) + lw + a.u(16.0)
+    let vw = b.r() - a.u(21.0) - vx
+    let cut = a.g.measure(value, TS) > vw
+    let st = a.area(q, .Row(i), if cut { value } else { "Klicken kopiert den Wert" })
+    a.shade(q, st, a.u(3.0))
+    let _ = a.g.text(label, at(b.x + a.u(27.0), y - a.u(1.0), lw + 1.0, h), TS, 0xDFE1E5)
+    let _ = a.g.text(value, at(vx, y - a.u(1.0), vw, h), TS, TEXT, .Right)
+    a.ring(q, .Row(i))
+    y + h
+}
+
+fn App.paint_side(mut a: App) needs { Ui } {
+    let b = a.l.side
+    a.g.fill(b, SIDE)
+    a.g.fill(at(b.x, b.y, a.u(1.0), b.h), SEP)
+    let _ = a.area(b, .Panel, "", false)
+    let names: [str; 2] = ["Bildinfo", "Inspektor"]
+    let xs: [f32; 2] = [13.0, 118.0]
+    for i in 0..2u64 {
+        let q = at(b.x + a.u(xs[i]), b.y, a.u(if i == 0 { 100.0 } else { 107.0 }), a.u(48.0))
+        let act: Act = .Tab(i.to_u32())
+        let st = a.area(q, act)
+        let on = a.tab == i.to_u32()
+        if st > 0 && !on { a.g.fill(at(q.x, q.y + a.u(1.0), q.w, q.h), HOVER) }
+        let _ = a.g.text(names[i], at(q.x, b.y, q.w, a.u(53.0)), if on { Style { size: 18.0, weight: 600 } } else { Style { size: 17.5, weight: 400 } }, TEXT, .Center)
+        a.ring(q, act)
+    }
+    a.g.fill(at(b.x, b.y + a.u(49.0), b.w, a.u(1.0)), SEP)
+    a.g.fill(at(b.x + a.u(if a.tab == 0 { 13.0 } else { 118.0 }), b.y + a.u(46.0), a.u(if a.tab == 0 { 100.0 } else { 107.0 }), a.u(3.0)), ACCENT)
+    let c = at(b.r() - a.u(43.0), b.y + a.u(9.0), a.u(36.0), a.u(36.0))
+    let st = a.area(c, .SideClose, "Seitenleiste schließen")
+    a.shade(c, st, a.u(4.0))
+    a.g.icon(.Close, c, 17.0, TEXT, 1.5)
+    a.ring(c, .SideClose)
+    let edge = at(b.x - a.u(3.0), b.y, a.u(7.0), b.h)
+    let _ = a.area(edge, .Edge, "", false)
+    let body = at(b.x + a.u(1.0), b.y + a.u(50.0), b.w - a.u(1.0), b.h - a.u(50.0))
+    a.side_scroll = limit(a.side_scroll, 0.0, a.side_max)
+    a.g.clip(body)
+    let top = b.y - a.side_scroll
+    let end = if a.cur() >= a.shots.len() { body.y } else if a.tab == 0 { a.paint_info(top) } else { a.paint_inspector(top) }
+    a.g.unclip()
+    let tall = end + a.side_scroll - body.y + a.u(12.0)
+    a.side_max = if tall > body.h { tall - body.h } else { 0.0 }
+    if a.side_max > 0.0 {
+        let h = body.h * body.h / tall
+        a.g.round(at(b.r() - a.u(6.0), body.y + (body.h - h) * a.side_scroll / a.side_max, a.u(4.0), h), a.u(2.0), 0x4A4F56)
+    }
+}
+
+/// Facts that belong to the camera section, in reading order.
+fn App.split_facts(a: App) -> (Vec<(str, str)>, Vec<(str, str)>) {
+    let cam: Vec<(str, str)> = []
+    let rest: Vec<(str, str)> = []
+    let i = a.cur()
+    if i >= a.shots.len() { return (cam, rest) }
+    for c in CAMERA { for (k, v) in a.shots[i].facts { if k == c { cam.push((k.clone(), v.clone())) } } }
+    for (k, v) in a.shots[i].facts {
+        let known = false
+        for c in CAMERA { if c == k { known = true } }
+        if !known { rest.push((k.clone(), v.clone())) }
+    }
+    if a.player.on { for (k, v) in a.player.facts { rest.push((k.clone(), v.clone())) } }
+    (cam, rest)
+}
+
+fn App.paint_info(mut a: App, top: f32) -> f32 needs { Ui } {
+    let b = a.l.side
+    let i = a.cur()
+    let y = top + a.u(65.0)
+    if a.shots[i].base != 0 {
+        let q = at(b.x + a.u(13.0), y, b.w - a.u(26.0), a.u(139.0))
+        a.paint_histogram(q)
+        y += a.u(153.0)
+    }
+    y = a.head(y, 0, "Datei")
+    if a.folds[0] {
+        let name = name_of(a.shots[i].key.path)
+        y = a.row(y, "Name", name)
+        if a.shots[i].format.len() > 0 { y = a.row(y, "Format", a.shots[i].format.clone()) }
+        let (w, h) = a.source()
+        if w > 0.0 && !(a.player.on && a.player.kind == 2) { y = a.row(y, "Auflösung", "${w.to_u32()} × ${h.to_u32()}") }
+        if a.index >= 0 {
+            let n = a.list.size(a.index.to_u32())
+            y = a.row(y, "Größe", size_text(n))
+        }
+        if a.shots[i].base != 0 {
+            let space = if a.shots[i].space.len() > 0 { a.shots[i].space.clone() } else { "sRGB" }
+            y = a.row(y, "Farbraum", space)
+            y = a.row(y, "Farbtiefe", "${a.shots[i].depth} Bit")
+            if !a.shots[i].opaque { y = a.row(y, "Transparenz", "Ja") }
+            if a.shots[i].pages > 1 { y = a.row(y, a.shots[i].page_word.clone(), "${a.want.page + 1} von ${a.shots[i].pages}") }
+        }
+        y += a.u(8.0)
+    }
+    let (cam, rest) = a.split_facts()
+    if cam.len() > 0 {
+        y = a.head(y, 1, "Kamera")
+        if a.folds[1] {
+            for (k, v) in cam { y = a.row(y, k, v) }
+            y += a.u(10.0)
+        }
+    }
+    if a.shots[i].base != 0 {
+        y = a.head(y, 2, "Farbkanäle")
+        if a.folds[2] {
+            a.paint_channels(y + a.u(8.0))
+            y += a.u(58.0)
+        }
+    }
+    if rest.len() > 0 {
+        y = a.head(y, 3, "Weitere Angaben")
+        if a.folds[3] {
+            for (k, v) in rest { y = a.row(y, k, v) }
+            y += a.u(8.0)
+        }
+    }
+    a.paint_notes(y)
+}
+fn App.paint_notes(mut a: App, from: f32) -> f32 needs { Ui } {
+    let i = a.cur()
+    let y = from
+    if a.shots[i].notes.len() == 0 { return y }
+    let b = a.l.side
+    y = a.head(y, 7, "Hinweise")
+    if a.folds[7] {
+        for j in 0..a.shots[i].notes.len() {
+            let n = a.shots[i].notes[j].clone()
+            y += a.g.paragraph(n, at(b.x + a.u(27.0), y + a.u(4.0), b.w - a.u(48.0), 0.0), T13, TEXT2) + a.u(8.0)
+        }
+    }
+    y
+}
+
+const CHANNELS: [(str, Cmd, u32); 6] = [("RGB", .Rgb, 1), ("R", .Red, 2), ("G", .Green, 3), ("B", .Blue, 4), ("A", .Alpha, 5), ("RGBA", .Rgba, 0)]
+fn App.paint_channels(mut a: App, y: f32) needs { Ui } {
+    let b = a.l.side
+    let i = a.cur()
+    let alpha = !a.shots[i].opaque
+    let n: u64 = if alpha { 6 } else { 4 }
+    let gap = a.u(4.0)
+    let x = b.x + a.u(21.0)
+    let first = a.u(if alpha { 62.0 } else { 92.0 })
+    let each = (b.w - a.u(36.0) - first - gap * (n - 1).to_f32()) / (n - 1).to_f32()
+    for j in 0..n {
+        // RGBA comes first when there is an alpha channel.
+        let (name, cmd, ch) = CHANNELS[if alpha { (j + 5) % 6 } else { j }]
+        let w = (if j == 0 { first } else { each }).round()
+        let on = a.channel == ch || (!alpha && ch == 1 && a.channel == 0)
+        a.flat(at(x.round(), y, w, a.u(35.0)), name, .Run(cmd), on, true)
+        x += w + gap
+    }
+}
+
+const INK: [u32; 8] = [0x16171A, 0x3A53D8, 0x3C963C, 0x4A90D0, 0xBA3838, 0xA05AB0, 0x87A055, 0x8094B0]
+fn App.paint_histogram(mut a: App, q: Box4) needs { Ui } {
+    a.g.round(q, a.u(2.0), INK[0])
+    let i = a.cur()
+    if a.shots[i].hist.len() > 0 {
+        let w = q.w.to_u32() - 2
+        let h = q.h.to_u32() - 2
+        let key = w * 2 + if a.hist_log { 1u32 } else { 0u32 } + if a.light { 0x1_0000u32 } else { 0u32 }
+        if a.hist_bmp == 0 || a.hist_of != a.shots[i].id || a.hist_key != key {
+            kova.sys.release(mut a.hist_bmp)
+            let ink: Vec<u32> = []
+            for c in INK { ink.push(a.g.tone(c)) }
+            let px = curves(a.shots[i].hist, w, h - (h / 20), a.hist_log, ink)
+            a.hist_bmp = a.g.bitmap(kova.sys.Win.addr32(px, 0, 0), w * 4, w, h - (h / 20), true)
+            kova.sys.hold(px)
+            a.hist_of = a.shots[i].id
+            a.hist_key = key
+        }
+        let r = at(q.x + 1.0, q.b() - 1.0 - (h - (h / 20)).to_f32(), w.to_f32(), (h - (h / 20)).to_f32())
+        a.g.image(a.hist_bmp, r, at(0.0, 0.0, r.w, r.h), 0)
+        let st = a.area(q, .HistMode, if a.hist_log { "Klicken für lineare Skala" } else { "Klicken für logarithmische Skala" }, false)
+        if st > 0 && q.has(a.mx, a.my) {
+            let v = limit((a.mx - q.x) / q.w * 256.0, 0.0, 255.0).to_u32()
+            a.g.fill(at(a.mx.floor(), q.y + 1.0, 1.0, q.h - 2.0), 0xD0D4DA, 0.7)
+            let hh = v.to_u64()
+            let t = "$v   R ${a.shots[i].hist[512 + hh]}   G ${a.shots[i].hist[256 + hh]}   B ${a.shots[i].hist[hh]}"
+            let _ = a.g.text(t, at(q.x + a.u(8.0), q.y + a.u(3.0), q.w - a.u(16.0), a.u(22.0)), Style { size: 13.0, weight: 400 }, TEXT, .Right)
+        }
+    }
+    a.g.border(q, a.u(3.0), SEP_SIDE, a.u(1.0))
+}
+/// Three overlapping filled curves as one opaque picture.
+fn curves(hist: [u32], w: u32, h: u32, log: bool, ink: [u32]) -> Vec<u32> {
+    let level: Vec<f32> = []
+    let peak: f32 = 0.0
+    for c in 0..3u64 {
+        for x in 0..w.to_u64() {
+            let p = x.to_f32() * 256.0 / w.to_f32()
+            let i = p.to_u64()
+            let f = p - i.to_f32()
+            let l = hist[c * 256 + i].to_f32()
+            let r = hist[c * 256 + if i < 255 { i + 1 } else { i }].to_f32()
+            let v = l + (r - l) * f
+            if log { v = (v + 1.0).ln() }
+            level.push(v)
+            // Pure black and white often tower over everything else and would flatten the curves.
+            if i > 0 && i < 255 && v > peak { peak = v }
+        }
+    }
+    if peak <= 0.0 { peak = 1.0 }
+    let px: Vec<u32> = []
+    for y in 0..h {
+        let from = (h - y).to_f32()
+        for x in 0..w.to_u64() {
+            let m: u64 = 0
+            for c in 0..3u64 { if level[c * w.to_u64() + x] / peak * h.to_f32() >= from { m += 1 << c } }
+            px.push(ink[m] | 0xFF00_0000)
+        }
+    }
+    px
+}
+test "histogram curves reach the peak and stay on the floor" {
+    let h: Vec<u32> = []
+    for _ in 0..1024 { h.push(0) }
+    h[512 + 128] = 10
+    let p = curves(h, 256, 10, false, INK)
+    assert p[128] == INK[4] | 0xFF00_0000
+    assert p[9 * 256 + 20] == INK[0] | 0xFF00_0000
+}
+
+fn hex2(v: u32) -> str {
+    let d = "0123456789ABCDEF"
+    "${d[(v / 16 & 15).to_u64()..(v / 16 & 15).to_u64() + 1]}${d[(v & 15).to_u64()..(v & 15).to_u64() + 1]}"
+}
+pub fn hsv(r: u32, g: u32, b: u32) -> (u32, u32, u32) {
+    let hi = if r > g { if r > b { r } else { b } } else if g > b { g } else { b }
+    let lo = if r < g { if r < b { r } else { b } } else if g < b { g } else { b }
+    let d = (hi - lo).to_f32()
+    let s = if hi == 0 { 0.0 } else { d / hi.to_f32() * 100.0 }
+    let v = hi.to_f32() / 2.55
+    let h = if hi == lo { 0.0 } else if hi == r { (g.to_f32() - b.to_f32()) / d * 60.0 } else if hi == g { 120.0 + (b.to_f32() - r.to_f32()) / d * 60.0 } else { 240.0 + (r.to_f32() - g.to_f32()) / d * 60.0 }
+    ((if h < 0.0 { h + 360.0 } else { h }).round().to_u32() % 360, s.round().to_u32(), v.round().to_u32())
+}
+test "colour values" {
+    assert hsv(255, 0, 0) == (0, 100, 100)
+    assert hsv(0, 0, 255) == (240, 100, 100)
+    assert hsv(128, 128, 128) == (0, 0, 50)
+    assert hex2(171) == "AB"
+}
+
+fn App.paint_inspector(mut a: App, top: f32) -> f32 needs { Ui } {
+    let b = a.l.side
+    let i = a.cur()
+    let y = top + a.u(50.0)
+    if a.shots[i].base != 0 {
+        y = a.head(y, 4, "Pixel")
+        if a.folds[4] {
+            y = a.paint_pixel(y)
+            y += a.u(10.0)
+        }
+        y = a.head(y, 5, "Kanäle")
+        if a.folds[5] {
+            a.paint_channels(y + a.u(6.0))
+            a.flat(at(b.x + a.u(21.0), y + a.u(47.0), b.w - a.u(36.0), a.u(35.0)), "Normalen-Vorschau", .Run(.Normals), a.channel == 6, true)
+            y += a.u(96.0)
+        }
+    }
+    let t: Vec<(str, str)> = []
+    let more = false
+    if a.shots[i].texture is .Some(x) {
+        t.push(("Pixelformat", x.layout.clone()))
+        if x.dxgi != 0 { t.push(("DXGI-Format", "${x.dxgi}")) }
+        t.push(("Mip-Stufen", "${x.mips}"))
+        if x.faces > 1 { t.push(("Cubemap-Seiten", "${x.faces}")) }
+        if x.layers > 1 { t.push(("Array-Ebenen", "${x.layers}")) }
+        if x.depth > 1 { t.push(("Tiefe", "${x.depth}")) }
+        if x.alpha.len() > 0 { t.push(("Alphamodus", x.alpha.clone())) }
+        t.push(("Texturspeicher", size_text(x.bytes)))
+        t.push(("Gezeigte Stufe", "Mip ${a.want.mip}, Bildebene ${a.want.face + 1}"))
+        more = x.mips > 1 || x.faces > 1 || x.layers > 1
+    }
+    if t.len() > 0 {
+        y = a.head(y, 6, "Textur")
+        if a.folds[6] {
+            for (k, v) in t { y = a.row(y, k, v) }
+            if more {
+                let w = ((b.w - a.u(40.0)) / 2.0).round()
+                a.flat(at(b.x + a.u(21.0), y + a.u(6.0), w, a.u(35.0)), "Mip größer", .Run(.PagePrev), false, a.want.mip > 0)
+                a.flat(at(b.x + a.u(25.0) + w, y + a.u(6.0), w, a.u(35.0)), "Mip kleiner", .Run(.PageNext), false, true)
+                a.flat(at(b.x + a.u(21.0), y + a.u(45.0), w, a.u(35.0)), "Ebene zurück", .Run(.FacePrev), false, a.want.face > 0)
+                a.flat(at(b.x + a.u(25.0) + w, y + a.u(45.0), w, a.u(35.0)), "Ebene vor", .Run(.FaceNext), false, true)
+                y += a.u(88.0)
+            }
+            y += a.u(8.0)
+        }
+    }
+    y = a.head(y, 1, "Technik")
+    if a.folds[1] {
+        y = a.row(y, "Decoder", a.shots[i].decoder.clone())
+        if a.shots[i].variant.len() > 0 { y = a.row(y, "Variante", a.shots[i].variant.clone()) }
+        y = a.row(y, "Lesen", "${decimal(a.shots[i].read_ms, 1)} ms")
+        y = a.row(y, "Decodieren", "${decimal(a.shots[i].decode_ms, 1)} ms")
+        y = a.row(y, "Bis zur Anzeige", "${decimal(a.shown_ms, 1)} ms")
+        y = a.row(y, "Renderer", a.renderer())
+        y = a.row(y, "Grafikadapter", a.g.adapter.clone())
+        y = a.row(y, "Pixel im Speicher", size_text(a.shots[i].bytes))
+        y = a.row(y, "Auf der Grafikkarte", size_text(a.main.w.to_u64() * a.main.h.to_u64() * 4))
+        y = a.row(y, "Gezeigte Stufe", "1 : ${1u64 << a.main.level.to_u64()}")
+        let total: u64 = 0
+        for s in a.shots { total += s.bytes }
+        y = a.row(y, "Bild-Cache", "${a.shots.len()} Bilder, ${size_text(total)}")
+        if a.player.on { for j in 0..a.player.facts.len() {
+            let k = a.player.facts[j].0.clone()
+            let v = a.player.facts[j].1.clone()
+            y = a.row(y, k, v)
+        } }
+        y += a.u(8.0)
+    }
+    a.paint_notes(y)
+}
+fn App.paint_pixel(mut a: App, from: f32) -> f32 needs { Ui } {
+    let b = a.l.side
+    let y = from
+    let p = a.pick
+    if p is .None {
+        let _ = a.g.text("Maus über das Bild bewegen", at(b.x + a.u(27.0), y, b.w - a.u(48.0), a.u(28.0)), T14, TEXT2)
+        return y + a.u(28.0)
+    }
+    let (px, py) = p ?? (0, 0)
+    y = a.row(y, "Position", "$px, $py")
+    let c = a.color_at(px, py)
+    if c is .None {
+        let _ = a.g.text("Farbwerte folgen mit der vollen Auflösung", at(b.x + a.u(27.0), y, b.w - a.u(48.0), a.u(28.0)), T14, TEXT2)
+        return y + a.u(28.0)
+    }
+    let v = c ?? 0
+    let bl = v & 255
+    let g = v >> 8 & 255
+    let r = v >> 16 & 255
+    let al = v >> 24
+    y = a.row(y, "HEX", "#${hex2(r)}${hex2(g)}${hex2(bl)}")
+    y = a.row(y, "RGB", "$r, $g, $bl")
+    y = a.row(y, "RGBA", "$r, $g, $bl, $al")
+    y = a.row(y, "Alpha", "$al (${al * 100 / 255} %)")
+    let (h, s, l) = hsv(r, g, bl)
+    y = a.row(y, "HSV", "$h°, $s %, $l %")
+    // Loupe of real pixels around the position
+    let n: i64 = 11
+    let px2: Vec<u32> = []
+    for j in 0..n {
+        for i in 0..n {
+            let x = px.to_i64() + i - n / 2
+            let yy = py.to_i64() + j - n / 2
+            let q: Option<u32> = if x < 0 || yy < 0 { .None } else { a.color_at(x.to_u32(), yy.to_u32()) }
+            px2.push((q ?? a.g.tone(0x16171A)) | 0xFF00_0000)
+        }
+    }
+    let side = a.u(165.0)
+    let q = at((b.x + a.u(27.0)).round(), (y + a.u(8.0)).round(), side, side)
+    let bmp = a.g.bitmap(kova.sys.Win.addr32(px2, 0, 0), 44, 11, 11, true)
+    kova.sys.hold(px2)
+    if bmp != 0 { a.g.image(bmp, q, at(0.0, 0.0, 11.0, 11.0), 0) }
+    kova.sys.release(mut bmp)
+    a.g.border(q, 0.0, BORDER, a.u(1.0))
+    let cell = side / 11.0
+    a.g.border(at(q.x + cell * 5.0, q.y + cell * 5.0, cell, cell), 0.0, ACCENT, a.u(2.0))
+    let w = at(q.r() + a.u(12.0), q.y, b.r() - a.u(21.0) - q.r() - a.u(12.0), a.u(80.0))
+    a.g.light = false
+    a.g.fill(w, v & 0xFFFFFF)
+    a.g.light = a.light
+    a.g.border(w, 0.0, BORDER, a.u(1.0))
+    let k = at(w.x, w.b() + a.u(10.0), w.w, a.u(35.0))
+    a.flat(k, "Farbe kopieren", .SwatchCopy, false, true)
+    y + a.u(180.0)
+}

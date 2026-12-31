@@ -1,0 +1,241 @@
+namespace kova.codec
+
+pub fn sgi(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "Kova SGI"
+    p.format = "SGI"
+    let size = u8at(d, 3).to_u64()
+    let dim = be16(d, 4)
+    let n = if dim < 3 { 1u64 } else { be16(d, 10).to_u64() }
+    let (w, h) = sized(be16(d, 6).to_u64(), if dim < 2 { 1 } else { be16(d, 8).to_u64() }, want)?
+    if n == 0 || size == 0 || size > 2 { fail bad("Der SGI-Kopf ist ungültig") }
+    let rle = u8at(d, 2) == 1
+    p.depth = (size * 8).to_u32()
+    p.may_alpha = n == 2 || n == 4
+    p.variant = "${if n < 3 { "Graustufen" } else { "RGB" }}${if p.may_alpha { " mit Alpha" } else { "" }}, ${p.depth} Bit${if rle { ", RLE" } else { "" }}"
+    let row = w.to_u64() * size
+    let plane = row * h.to_u64()
+    let used = least(n, 4)
+    let own: Vec<u8> = []
+    if rle {
+        own = kova.sys.zeros(plane * used)
+        let rows = h.to_u64() * n
+        for i in 0..h.to_u64() * used {
+            let at = be32(d, 512 + i * 4).to_u64()
+            if !sgi_row(clip(d, at, be32(d, 512 + (rows + i) * 4).to_u64()), mut own[i * row..(i + 1) * row], size) && p.notes.len() == 0 { p.note("Die Bilddaten sind beschädigt oder unvollständig") }
+        }
+    } else { short_data(d.len() - least(512, d.len()), plane * n, mut p) }
+    let body = if rle { own[..] } else { clip(d, 512, d.len()) }
+    let _ = p.alloc(w, h, if size == 2 { .Rgba16 } else { .Bgra8 }, want)?
+    if !p.may_alpha { p.fill([0], [], Rows { st: 0, a: [KEEP, KEEP, KEEP, ABSENT], ..plain(w, h, 1, .U8, false, 1.0, size.to_u32() * 4) }, want) }
+    for c in 0..4u64 {
+        let from = if used > 2 { c } else if c < 3 { 0 } else { 1 }
+        if from < used { p.lay(c, clip(body, from * plane, plane), if size == 2 { .U16 } else { .U8 }, if size == 2 { 65535.0 } else { 255.0 }, 1, want) }
+    }
+}
+fn sgi_row(s: [u8], mut o: [u8], z: u64) -> bool {
+    let i: u64 = 0
+    let x: u64 = 0
+    while i + z <= s.len() {
+        let c = s[i + z - 1]
+        i += z
+        let n = least((c & 127).to_u64() * z, o.len() - x)
+        if n == 0 { return x == o.len() }
+        if c > 127 {
+            if i + n > s.len() { return false }
+            for k in 0..n { o[x + k] = s[i + k] }
+            i += n
+        } else {
+            if i + z > s.len() { return false }
+            for k in 0..n { o[x + k] = s[i + k % z] }
+            i += z
+        }
+        x += n
+    }
+    x == o.len()
+}
+
+/// The number behind `key` in C text such as `#define name_width 16`.
+fn defined(d: [u8], key: str) -> u64 {
+    let i = (seek(d, 0, least(d.len(), 65536), key) ?? return 0) + key.len()
+    let n: u64 = 0
+    while i < d.len() && gap(d[i]) { i += 1 }
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' && n < 1_000_000_000 {
+        n = n * 10 + (d[i] - '0').to_u64()
+        i += 1
+    }
+    n
+}
+fn hex(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { (l - 'a').to_u32() + 10 } else { 16 }
+}
+
+pub fn xbm(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "Kova XBM"
+    p.format = "XBM"
+    p.variant = "Schwarz-Weiß, 1 Bit"
+    p.depth = 1
+    let (w, h) = sized(defined(d, "_width"), defined(d, "_height"), want)?
+    let i = seek(d, 0, d.len(), "{") ?? fail bad("XBM ohne Bilddaten")
+    // X10 files hold 16 bit words.
+    let wide = seek(d, 0, i, " short ") is .Some(_)
+    let row = if wide { (w.to_u64() + 15) / 16 * 2 } else { (w.to_u64() + 7) / 8 }
+    let v: Vec<u8> = []
+    while i < d.len() && d[i] != '}' {
+        if d[i] < '0' || d[i] > '9' {
+            i += 1
+            continue
+        }
+        let n: u32 = 0
+        let sixteen = d[i] == '0' && u8at(d, i + 1) | 32 == 'x'
+        if sixteen { i += 2 }
+        while i < d.len() && hex(d[i]) < (if sixteen { 16u32 } else { 10 }) {
+            n = (n & 0xFFFF) * (if sixteen { 16 } else { 10 }) + hex(d[i])
+            i += 1
+        }
+        v.push((n & 255).to_u8())
+        if wide { v.push(((n >> 8) & 255).to_u8()) }
+    }
+    short_data(v.len(), row * h.to_u64(), mut p)
+    let _ = p.alloc(w, h, .Bgra8, want)?
+    p.fill(v, [0xFFFF_FFFF, 0xFF00_0000], Rows { op: .IndexLow, w, h, st: row, bits: 1 }, want)
+}
+
+/// The strings of an XPM file: quoted C text, or plain lines in version 2.
+fn xpm_line(d: [u8], mut i: u64, two: bool) -> [u8] {
+    if two {
+        while i < d.len() && (d[i] == '\n' || d[i] == '\r') { i += 1 }
+    } else {
+        while i < d.len() && d[i] != '"' {
+            if tag(d, i, "/*") { i = (seek(d, i + 2, d.len(), "*/") ?? d.len()) + 1 }
+            i += 1
+        }
+        i += 1
+    }
+    let from = least(i, d.len())
+    while i < d.len() && !(if two { d[i] == '\n' || d[i] == '\r' } else { d[i] == '"' }) { i += 1 }
+    let to = least(i, d.len())
+    i += 1
+    d[from..to]
+}
+fn xpm_colour(name: str) -> u32 needs { Av } {
+    let b = std.bytes.of_str(name)
+    let low = std.text.ascii_lower_str(name)
+    if low.eq("none") || low.eq("transparent") { return 0 }
+    if b.len() > 3 && b[0] == '#' && (b.len() - 1) % 3 == 0 {
+        let z = (b.len() - 1) / 3
+        let v: u32 = 255
+        for c in 0..3u64 {
+            let hi = hex(b[1 + c * z]) & 15
+            v = (v << 8) | (hi << 4) | (if z > 1 { hex(b[2 + c * z]) & 15 } else { hi })
+        }
+        return v
+    }
+    if low.starts_with("gray") || low.starts_with("grey") {
+        let n = std.num.parse_u32(low[4..]) ?? 999
+        if n <= 100 { return 0xFF00_0000 | ((n * 255 + 50) / 100 * 0x10101) }
+    }
+    let o = kova.sys.zeros(4)
+    if Av.colour(mut o, kova.sys.ansi(low.replace(" ", "")), - 1, 0) < 0 { return 0xFF00_0000 }
+    0xFF00_0000 | (o[0].to_u32() << 16) | (o[1].to_u32() << 8) | o[2].to_u32()
+}
+fn xpm_key(s: [u8], at: u64, n: u64) -> u64 {
+    let k: u64 = 0
+    for i in 0..n { k = (k << 8) | u8at(s, at + i).to_u64() }
+    k
+}
+pub fn xpm(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Av } fails { DecodeError } {
+    p.decoder = "Kova XPM"
+    p.format = "XPM"
+    let two = tag(d, 0, "! XPM2")
+    let i: u64 = 0
+    if two { let _ = xpm_line(d, mut i, true) }
+    let head: Vec<u64> = []
+    for q in std.text.from_utf8_lossy(xpm_line(d, mut i, two)).split_whitespace() { head.push(whole(q)) }
+    if head.len() < 4 || head[3] == 0 || head[3] > 8 || head[2] == 0 { fail bad("Der XPM-Kopf ist ungültig") }
+    let (w, h) = sized(head[0], head[1], want)?
+    let z = head[3]
+    let colours: std.Map<u64, u32> = std.Map.new()
+    let first: u32 = 0
+    for n in 0..head[2] {
+        if i >= d.len() { break }
+        let s = xpm_line(d, mut i, two)
+        let best = ""
+        let rank: u64 = 9
+        let kind: u64 = 9
+        let value = ""
+        // Visual keys c, g, g4 and m in this order of preference; a name may have several words.
+        for q in "${std.text.from_utf8_lossy(clip(s, z, s.len()))} m".split_whitespace() {
+            let k: u64 = if q.eq("c") { 0 } else if q.eq("g") { 1 } else if q.eq("g4") { 2 } else if q.eq("m") { 3 } else if q.eq("s") { 8 } else { 9 }
+            if k == 9 {
+                value.push(q)
+                continue
+            }
+            if kind < rank && kind < 8 && value.len() > 0 {
+                rank = kind
+                best = value.clone()
+            }
+            kind = k
+            value = ""
+        }
+        let v = xpm_colour(best)
+        if v == 0 { p.may_alpha = true }
+        if n == 0 { first = v }
+        let _ = colours.insert(xpm_key(s, 0, z), v)
+    }
+    p.variant = "${head[2]} Farben"
+    let at = p.alloc(w, h, .Bgra8, want)?
+    for y in 0..h.to_u64() {
+        if i >= d.len() {
+            p.note("Die Bilddaten enden in Zeile $y von $h")
+            break
+        }
+        let s = xpm_line(d, mut i, two)
+        for x in 0..least(w.to_u64(), s.len() / z) { kova.sys.wr32(at + y * p.stride, x * 4, colours.get(xpm_key(s, x * z, z)) ?? first) }
+    }
+}
+
+pub fn xwd(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "Kova XWD"
+    p.format = "XWD"
+    let e = be32(d, 4) == 7
+    let f: Vec<u32> = []
+    for i in 0..25u64 { f.push(u32of(d, i * 4, e)) }
+    let (w, h) = sized(f[4].to_u64(), f[5].to_u64(), want)?
+    let (depth, bpp, st, big) = (f[3], f[11], f[12].to_u64(), f[7] == 1)
+    if depth > 1 && f[2] != 2 { fail variant("XWD mit getrennten Bitebenen") }
+    let map = f[0].to_u64()
+    let count = least(f[19].to_u64(), 65536)
+    let body = clip(d, map + count * 12, d.len())
+    short_data(body.len(), st * h.to_u64(), mut p)
+    p.depth = depth
+    p.variant = "$bpp Bit je Bildpunkt, ${if f[13] > 3 { "Echtfarben" } else if count > 0 { "Palette" } else { "Graustufen" }}"
+    let r = Rows { op: .Index, w, h, st, bits: bpp }
+    if bpp == 24 {
+        let _ = p.alloc(w, h, .Bgra8, want)?
+        let blue: u32 = if (f[16] == 0xFF) == big { 2 } else { 0 }
+        p.fill(body, [], Rows { op: .Bytes, step: 3, a: [2 - blue, 1, blue, ABSENT], ..r }, want)
+        return
+    }
+    if f[13] > 3 && (bpp == 16 || bpp == 32) {
+        let _ = p.alloc(w, h, .Bgra8, want)?
+        let fields = Rows { op: .Fields, a: [f[14], f[15], f[16], 0], ..r }
+        if big { p.fill(swapped(body, (bpp / 8).to_u64()), [], fields, want) } else { p.fill(body, [], fields, want) }
+        return
+    }
+    if bpp != 1 && bpp != 4 && bpp != 8 { fail variant("XWD mit $bpp Bit je Bildpunkt und Palette") }
+    let pal: Vec<u32> = []
+    let top: u32 = (1u32 << min32(depth, 8)) - 1
+    for i in 0..256u32 { pal.push(0xFF00_0000 | (min32(i, top) * 255 / max32(top, 1) * 0x10101)) }
+    for i in 0..count {
+        let c = map + i * 12
+        let k = u32of(d, c, e).to_u64()
+        if k < 256 { pal[k] = 0xFF00_0000 | ((u16of(d, c + 4, e) >> 8) << 16) | ((u16of(d, c + 6, e) >> 8) << 8) | (u16of(d, c + 8, e) >> 8) }
+    }
+    let _ = p.alloc(w, h, .Bgra8, want)?
+    // Bits run inside units whose bytes may be stored the other way round.
+    let high = if bpp == 1 { f[9] == 1 } else { big }
+    let rows = Rows { op: if high { .Index } else { .IndexLow }, ..r }
+    if bpp == 1 && high != big && (f[8] == 16 || f[8] == 32) { p.fill(swapped(body, (f[8] / 8).to_u64()), pal, rows, want) } else { p.fill(body, pal, rows, want) }
+}

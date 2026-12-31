@@ -1,0 +1,19 @@
+{
+  "name": "kova-image-codecs",
+  "version-string": "1",
+  "dependencies": [
+    { "name": "libjpeg-turbo", "features": ["jpeg8", "turbojpeg"] },
+    "libspng",
+    { "name": "libwebp", "features": ["anim"] },
+    { "name": "libavif", "features": ["dav1d"] },
+    { "name": "libheif", "default-features": false, "features": ["libde265", "header-compression", "iso23001-17", "openjpeg", "jpeg"] },
+    "libjxl",
+    { "name": "libraw", "features": ["dng-lossy"] },
+    "openjpeg",
+    "openexr",
+    "lcms",
+    "ktx",
+    { "name": "tiff", "default-features": false, "features": ["jpeg", "zip", "lzma", "zstd", "libdeflate"] },
+    { "name": "ffmpeg", "default-features": false, "features": ["avcodec", "avformat", "swscale", "swresample", "dav1d", "zlib", "bzip2", "lzma"] }
+  ]
+}

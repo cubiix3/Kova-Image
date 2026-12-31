@@ -1,0 +1,262 @@
+namespace kova.codec
+
+const ETC_MOD: [i32; 16] = [2, 8, 5, 17, 9, 29, 13, 42, 18, 60, 24, 80, 33, 106, 47, 183]
+const ETC_DIST: [i32; 8] = [3, 6, 11, 16, 23, 32, 41, 64]
+const EAC_MOD: [i32; 64] = [
+    2, 5, 8, 14, 2, 6, 9, 12, 1, 4, 7, 12, 1, 3, 5, 12, 2, 5, 7, 11, 2, 6, 8, 10, 3, 6, 7, 10, 2, 4, 7, 10,
+    1, 5, 7, 9, 1, 4, 7, 9, 1, 3, 7, 9, 1, 4, 6, 9, 2, 3, 6, 9, 0, 1, 2, 9, 3, 5, 7, 8, 2, 4, 6, 8
+]
+
+/// One row of ETC or EAC blocks to 4 lines of texels, `line` bytes each.
+/// `mode`: 0 ETC1, 1 ETC2 RGB, 2 with 1 bit alpha, 3 with EAC alpha, 4 R11, 5 signed, 6 RG11, 7 signed.
+@c_fn("kv_etc") @overflow(wrap)
+fn etc(s: [u8], mut d: [u8], mode: u32, line: u64) {
+    let size: u64 = if mode == 3 || mode >= 6 { 16 } else { 8 }
+    let cell: u64 = if mode < 4 { 4 } else if mode < 6 { 1 } else { 2 }
+    for x in 0..s.len() / size {
+        let b = s[x * size..(x + 1) * size]
+        let at = x * 4 * cell
+        if mode < 4 {
+            etc_colour(be64(b, size - 8), mut d, at, line, mode)
+            if mode == 3 { eac(be64(b, 0), mut d, at + 3, 4, line, 0) }
+        } else {
+            let kind: u32 = if mode & 1 == 1 { 2 } else { 1 }
+            eac(be64(b, 0), mut d, at, cell, line, kind)
+            if mode >= 6 { eac(be64(b, 8), mut d, at + 1, cell, line, kind) }
+        }
+    }
+}
+
+/// `kind`: 0 alpha with 8 bits, 1 unsigned with 11 bits, 2 signed. All leave 8 bits.
+@overflow(wrap)
+fn eac(v: u64, mut d: [u8], at: u64, step: u64, line: u64, kind: u32) {
+    let base = (v >> 56).to_i32()
+    let mul = ((v >> 52) & 15).to_i32()
+    let t = ((v >> 48) & 15) * 4
+    for i in 0..16u64 {
+        let code = (v >> (45 - i * 3)) & 7
+        let m = EAC_MOD[t + (code & 3)]
+        let q = if code < 4 { - m - 1 } else { m }
+        let o = at + (i / 4) * step + (i % 4) * line
+        if kind == 0 { d[o] = clamp8(base + q * mul) }
+        else if kind == 1 {
+            let r = base * 8 + 4 + q * (if mul == 0 { 1 } else { mul * 8 })
+            d[o] = ((if r < 0 { 0 } else if r > 2047 { 2047 } else { r }) * 255 / 2047).to_u8()
+        } else {
+            let r = base.to_i8().to_i32() * 8 + q * (if mul == 0 { 1 } else { mul * 8 })
+            d[o] = ((if r < - 1023 { - 1023 } else if r > 1023 { 1023 } else { r }) * 127 / 1023).to_u8()
+        }
+    }
+}
+
+@inline @overflow(wrap)
+fn put(mut d: [u8], o: u64, c: [i32; 3], m: i32) {
+    d[o] = clamp8(c[0] + m)
+    d[o + 1] = clamp8(c[1] + m)
+    d[o + 2] = clamp8(c[2] + m)
+    d[o + 3] = 255
+}
+@inline @overflow(wrap) fn x4(v: u64) -> i32 { ((v & 15) * 17).to_i32() }
+@inline @overflow(wrap) fn x5(v: i32) -> i32 { (v << 3) | (v >> 2) }
+
+@overflow(wrap)
+fn etc_colour(v: u64, mut d: [u8], at: u64, line: u64, mode: u32) {
+    let diff = (v >> 33) & 1 == 1
+    let clear = mode == 2 && !diff
+    if diff || mode == 2 {
+        let c: [i32; 3] = [0, 0, 0]
+        let e: [i32; 3] = [0, 0, 0]
+        let special: u64 = 3
+        for i in 0..3u64 {
+            let q = (v >> (56 - i * 8)) & 255
+            let base = (q >> 3).to_i32()
+            let step = (q & 7).to_i32()
+            let other = base + (if step > 3 { step - 8 } else { step })
+            if special == 3 && (other < 0 || other > 31) { special = i }
+            c[i] = x5(base)
+            e[i] = x5(other)
+        }
+        if special == 3 || mode == 0 {
+            halves(v, c, e, mut d, at, line, clear)
+            return
+        }
+        if special == 2 { planar(v, mut d, at, line) } else { distances(v, special == 0, mut d, at, line, clear) }
+        return
+    }
+    halves(v, [x4(v >> 60), x4(v >> 52), x4(v >> 44)], [x4(v >> 56), x4(v >> 48), x4(v >> 40)], mut d, at, line, false)
+}
+
+/// Selector of texel (x, y): 0, 1, 2 or 3.
+@inline @overflow(wrap) fn pick(v: u64, x: u64, y: u64) -> u64 {
+    let i = x * 4 + y
+    ((v >> i) & 1) | (((v >> (i + 16)) & 1) << 1)
+}
+@overflow(wrap)
+fn halves(v: u64, c: [i32; 3], e: [i32; 3], mut d: [u8], at: u64, line: u64, clear: bool) {
+    let flip = (v >> 32) & 1 == 1
+    for x in 0..4u64 {
+        for y in 0..4u64 {
+            let second = if flip { y >= 2 } else { x >= 2 }
+            let t = if second { (v >> 34) & 7 } else { (v >> 37) & 7 }
+            let s = pick(v, x, y)
+            let o = at + x * 4 + y * line
+            if clear && s == 2 {
+                for k in 0..4u64 { d[o + k] = 0 }
+                continue
+            }
+            let m = if clear && s == 0 { 0 } else { ETC_MOD[t * 2 + (s & 1)] }
+            put(mut d, o, if second { e } else { c }, if s >= 2 { - m } else { m })
+        }
+    }
+}
+/// The T and H modes: four paint colours at a distance from two base colours.
+@overflow(wrap)
+fn distances(v: u64, t: bool, mut d: [u8], at: u64, line: u64, clear: bool) {
+    let zero: [i32; 3] = [0, 0, 0]
+    let a = zero
+    let b = zero
+    let q: u64 = 0
+    if t {
+        a = [x4(((v >> 57) & 12) | ((v >> 56) & 3)), x4(v >> 52), x4(v >> 48)]
+        b = [x4(v >> 44), x4(v >> 40), x4(v >> 36)]
+        q = ((v >> 33) & 6) | ((v >> 32) & 1)
+    } else {
+        a = [x4(v >> 59), x4(((v >> 55) & 14) | ((v >> 52) & 1)), x4(((v >> 48) & 8) | ((v >> 47) & 7))]
+        b = [x4(v >> 43), x4(v >> 39), x4(v >> 35)]
+        let ca = (a[0] << 16) | (a[1] << 8) | a[2]
+        let cb = (b[0] << 16) | (b[1] << 8) | b[2]
+        q = ((v >> 32) & 4) | (((v >> 32) & 1) << 1) | (if ca >= cb { 1 } else { 0 })
+    }
+    let m = ETC_DIST[q]
+    for x in 0..4u64 {
+        for y in 0..4u64 {
+            let s = pick(v, x, y)
+            let o = at + x * 4 + y * line
+            if clear && s == 2 {
+                for k in 0..4u64 { d[o + k] = 0 }
+            } else if t {
+                if s == 0 { put(mut d, o, a, 0) } else { put(mut d, o, b, if s == 1 { m } else if s == 2 { 0 } else { - m }) }
+            } else {
+                put(mut d, o, if s < 2 { a } else { b }, if s & 1 == 0 { m } else { - m })
+            }
+        }
+    }
+}
+@overflow(wrap)
+fn planar(v: u64, mut d: [u8], at: u64, line: u64) {
+    let o: [u64; 3] = [(v >> 57) & 63, ((v >> 50) & 64) | ((v >> 49) & 63), ((v >> 43) & 32) | ((v >> 40) & 24) | ((v >> 39) & 7)]
+    let h: [u64; 3] = [((v >> 33) & 62) | ((v >> 32) & 1), (v >> 25) & 127, (v >> 19) & 63]
+    let w: [u64; 3] = [(v >> 13) & 63, (v >> 6) & 127, v & 63]
+    for c in 0..3u64 {
+        let a = wide_of(o[c], c)
+        let b = wide_of(h[c], c)
+        let e = wide_of(w[c], c)
+        for x in 0..4i32 {
+            for y in 0..4i32 {
+                let i = at + x.to_u64() * 4 + y.to_u64() * line
+                d[i + c] = clamp8((x * (b - a) + y * (e - a) + 4 * a + 2) >> 2)
+                d[i + 3] = 255
+            }
+        }
+    }
+}
+@inline @overflow(wrap)
+fn wide_of(v: u64, c: u64) -> i32 { (if c == 1 { (v << 1) | (v >> 6) } else { (v << 2) | (v >> 4) }).to_i32() }
+
+/// PVRTC1: two low resolution images, blended per texel. Blocks are stored in Morton order.
+@overflow(wrap)
+fn pvrtc(s: [u8], mut d: [u8], w: u32, h: u32, two: bool) {
+    let bw: u64 = if two { 8 } else { 4 }
+    let nx = pvrtc_side(w, bw.to_u32() * 2) / bw
+    let ny = pvrtc_side(h, 8) / 4
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            // Colours belong to block centres, so texels blend the four nearest blocks.
+            let px = x + nx * bw - bw / 2
+            let py = y + ny * 4 - 2
+            let bx = px / bw
+            let by = py / 4
+            let fx = (px % bw).to_i32()
+            let fy = (py % 4).to_i32()
+            let a: [i32; 4] = [0, 0, 0, 0]
+            let b: [i32; 4] = [0, 0, 0, 0]
+            for q in 0..4u64 {
+                let word = le32(s, morton((bx + (q & 1)) % nx, (by + (q >> 1)) % ny, nx, ny) * 8 + 4)
+                let k = (if q & 1 == 1 { fx } else { bw.to_i32() - fx }) * (if q >> 1 == 1 { fy } else { 4 - fy })
+                let ca = pvrtc_colour(word & 0xFFFE, true)
+                let cb = pvrtc_colour(word >> 16, false)
+                for c in 0..4u64 {
+                    a[c] += ca[c] * k
+                    b[c] += cb[c] * k
+                }
+            }
+            let (m, punch) = if two { pvrtc_mod2(s, x, y, nx, ny) } else { pvrtc_mod4(s, x, y, nx, ny) }
+            let o = (y * w.to_u64() + x) * 4
+            for c in 0..4u64 {
+                // The sums carry four or five more bits; the hardware widens to eight and then blends.
+                let (down, wide): (i32, i32) = if c < 3 { if two { (2, 7) } else { (1, 6) } } else if two { (1, 5) } else { (0, 4) }
+                d[o + c] = (((a[c] >> down) + (a[c] >> wide)) * (8 - m) + ((b[c] >> down) + (b[c] >> wide)) * m >> 3).to_u8()
+            }
+            if punch { d[o + 3] = 0 }
+        }
+    }
+}
+@overflow(wrap)
+fn morton(x: u64, y: u64, nx: u64, ny: u64) -> u64 {
+    let out: u64 = 0
+    let side = if nx < ny { nx } else { ny }
+    let bit: u64 = 0
+    while (1u64 << bit) < side {
+        out |= ((y >> bit) & 1) << (bit * 2)
+        out |= ((x >> bit) & 1) << (bit * 2 + 1)
+        bit += 1
+    }
+    out | ((if nx > ny { x } else { y }) >> bit) << (bit * 2)
+}
+@inline @overflow(wrap) fn up4(n: i32) -> i32 { (n << 1) | (n >> 3) }
+@overflow(wrap)
+fn pvrtc_colour(v: u32, first: bool) -> [i32; 4] {
+    let x = v.to_i32()
+    if v & 0x8000 != 0 {
+        let b = x & 31
+        return [(x >> 10) & 31, (x >> 5) & 31, if first { (b & 30) | (b >> 4) } else { b }, 15]
+    }
+    let b = x & 15
+    [up4((x >> 8) & 15), up4((x >> 4) & 15), if first { ((b & 14) << 1) | ((b & 14) >> 2) } else { up4(b) }, ((x >> 12) & 7) << 1]
+}
+/// Blend weight in eighths and whether the texel is cut out.
+@overflow(wrap)
+fn pvrtc_mod4(s: [u8], x: u64, y: u64, nx: u64, ny: u64) -> (i32, bool) {
+    let at = morton(x / 4 % nx, y / 4 % ny, nx, ny) * 8
+    let v = (le32(s, at) >> ((y % 4 * 4 + x % 4) * 2).to_u32()) & 3
+    if le32(s, at + 4) & 1 == 0 { return (match v { 0 => 0, 1 => 3, 2 => 5, _ => 8 }, false) }
+    (match v { 0 => 0, 3 => 8, _ => 4 }, v == 2)
+}
+@overflow(wrap)
+fn pvrtc_mod2(s: [u8], x: u64, y: u64, nx: u64, ny: u64) -> (i32, bool) {
+    let at = morton(x / 8 % nx, y / 4 % ny, nx, ny) * 8
+    let bits = le32(s, at)
+    let i = y % 4 * 8 + x % 8
+    if le32(s, at + 4) & 1 == 0 { return (if (bits >> i.to_u32()) & 1 == 1 { 8 } else { 0 }, false) }
+    // Every second texel is stored; the others are the mean of their stored neighbours.
+    if (x ^ y) & 1 == 0 { return (stored2(s, x, y, nx, ny), false) }
+    let w = nx * 8
+    let h = ny * 4
+    let l = stored2(s, (x + w - 1) % w, y, nx, ny)
+    let r = stored2(s, (x + 1) % w, y, nx, ny)
+    let u = stored2(s, x, (y + h - 1) % h, nx, ny)
+    let o = stored2(s, x, (y + 1) % h, nx, ny)
+    if bits & 1 == 0 { return ((l + r + u + o + 2) / 4, false) }
+    if (bits >> 20) & 1 == 0 { ((l + r + 1) / 2, false) } else { ((u + o + 1) / 2, false) }
+}
+@overflow(wrap)
+fn stored2(s: [u8], x: u64, y: u64, nx: u64, ny: u64) -> i32 {
+    let at = morton(x / 8 % nx, y / 4 % ny, nx, ny) * 8
+    let bits = le32(s, at)
+    let i = y % 4 * 8 + x % 8
+    if le32(s, at + 4) & 1 == 0 { return if (bits >> i.to_u32()) & 1 == 1 { 8 } else { 0 } }
+    let v = (bits >> (y % 4 * 8 + (x % 8 & 6)).to_u32()) & 3
+    // The low bit of the first and the middle pair selects the mode, their high bit counts twice.
+    let q = if i == 0 || (i == 20 && bits & 1 == 1) { (v & 2) | (v >> 1) } else { v }
+    match q { 0 => 0, 1 => 3, 2 => 5, _ => 8 }
+}

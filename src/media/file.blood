@@ -1,0 +1,77 @@
+namespace kova.media
+
+// The one file a player may read, as FFmpeg sees it. The callbacks get the address of this record:
+// handle, position, size, control section of the worker, `Link.at`.
+const FILE_BYTES: u64 = 40
+
+fn open_file(path: str, p: kova.ipc.Port, l: Link) -> u64 needs { kova.sys.Raw } fails { kova.codec.DecodeError } {
+    let h = kova.sys.Win.create_file(kova.sys.long_path(path), 0x8000_0000, 5, 0, 3, 0x0800_0000, 0)
+    if h == 0xFFFF_FFFF_FFFF_FFFF { fail kova.codec.DecodeError { kind: .Io, what: "Die Datei lässt sich nicht öffnen (Windows-Fehler ${kova.sys.Win.last_error()})" } }
+    let n: i64 = 0
+    let _ = kova.sys.Win.file_size(h, mut n)
+    let m = kova.sys.Win.valloc(0, FILE_BYTES, 0x3000, 4)
+    kova.sys.wr64(m, 0, h)
+    kova.sys.wr64(m, 16, n.to_u64())
+    kova.sys.wr64(m, 24, p.base)
+    kova.sys.wr64(m, 32, l.at)
+    m
+}
+fn close_file(m: u64) needs { kova.sys.Raw } {
+    let _ = kova.sys.Win.close(kova.sys.rd64(m, 0))
+    let _ = kova.sys.Win.vfree(m, 0, 0x8000)
+}
+/// Reads the whole file, for animations.
+fn read_all(m: u64) -> Vec<u8> needs { kova.sys.Raw } {
+    let v = kova.sys.zeros(kova.sys.rd64(m, 16))
+    let at: u64 = 0
+    while at < v.len() {
+        let want = if v.len() - at < 0x1000_0000 { v.len() - at } else { 0x1000_0000u64 }
+        let got: u32 = 0
+        if kova.sys.Win.read_file(kova.sys.rd64(m, 0), kova.sys.Win.addr8(v, 0, 0) + at, want.to_u32(), mut got, 0) == 0 || got == 0 { break }
+        at += got.to_u64()
+    }
+    v.truncate(at)
+    v
+}
+
+/// Another file or the end of the player is waiting.
+fn leaving(p: kova.ipc.Port) -> bool needs { std.Unsafe } {
+    let k = p.peek()
+    k != 0 && (k < kova.ipc.PAUSE || k == kova.ipc.STOP)
+}
+
+@c_fn("kv_media_read")
+fn file_read(m: u64, dst: u64, n: i32) -> i32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, Os } {
+        if leaving(kova.ipc.Port { base: kova.sys.rd64(m, 24), ev_req: 0, ev_rep: 0, ev_ack: 0, parent: 0 }) { return EXIT }
+        let got: u32 = 0
+        if n <= 0 || kova.sys.Win.read_file(kova.sys.rd64(m, 0), dst, n.to_u32(), mut got, 0) == 0 { return - 5 }
+        kova.sys.wr64(m, 8, kova.sys.rd64(m, 8) + got.to_u64())
+        if got == 0 { EOF } else { got.to_i32() }
+    }
+}
+@c_fn("kv_media_seek")
+fn file_seek(m: u64, off: i64, how: i32) -> i64 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com } {
+        let size = kova.sys.rdi64(m, 16)
+        if how & 0x10000 != 0 { return size }
+        let from: i64 = match how & 3 { 0 => 0, 1 => kova.sys.rdi64(m, 8), 2 => size, _ => return - 22 }
+        // `off` comes from the file, so it may be anything.
+        let to = from.wrapping_add(off)
+        if to < 0 || to > size { return - 22 }
+        let pos: i64 = 0
+        if kova.sys.Win.seek_file(kova.sys.rd64(m, 0), to, mut pos, 0) == 0 { return - 5 }
+        kova.sys.wr64(m, 8, to.to_u64())
+        to
+    }
+}
+extern service Calls {
+    @c_symbol("kv_media_read") fn read() -> std.ffi.CFn<u64>
+    @c_symbol("kv_media_seek") fn seek() -> std.ffi.CFn<u64>
+    @c_symbol("kv_media_format") fn format() -> std.ffi.CFn<u64>
+    @c_symbol("kv_media_thread") fn thread() -> std.ffi.CFn<u64>
+    @c_symbol("kv_notify_query") fn notify_query() -> std.ffi.CFn<u64>
+    @c_symbol("kv_notify_count") fn notify_count() -> std.ffi.CFn<u64>
+    @c_symbol("kv_notify_other") fn notify_other() -> std.ffi.CFn<u64>
+    @c_symbol("kv_notify_default") fn notify_default() -> std.ffi.CFn<u64>
+}

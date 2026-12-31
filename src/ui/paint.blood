@@ -1,0 +1,641 @@
+namespace kova.ui
+
+/// Registers a clickable area. Returns 0, 1 while the mouse is over it, 2 while it is pressed.
+pub fn App.area(mut a: App, b: Box4, act: Act, tip: str = "", focus: bool = true) -> u32 {
+    let t: u32 = 0
+    if tip.len() > 0 {
+        a.tips.push(tip.clone())
+        t = a.tips.len().to_u32()
+    }
+    a.hits.push(Hit { b, act, tip: t, focus })
+    if a.hot != act { 0 } else if a.down == act { 2 } else if a.down is .Nothing { 1 } else { 0 }
+}
+fn App.ring(mut a: App, b: Box4, act: Act) needs { Ui } {
+    if a.kbd && a.focus == act { a.g.border(b, a.u(4.0), ACCENT, a.u(1.6)) }
+}
+/// Background of the area registered last.
+fn App.shade(mut a: App, b: Box4, state: u32, r: f32) needs { Ui } {
+    let act = a.hits[a.hits.len() - 1].act
+    let v = a.glow(act, state > 0)
+    if state == 2 { a.g.round(b, r, PRESS) } else if v > 0.0 { a.g.round(b, r, HOVER, v) }
+}
+/// Fades a hover background in and out over 80 ms.
+fn App.glow(mut a: App, act: Act, on: bool) -> f32 {
+    let i: u64 = 0
+    while i < a.glows.len() && a.glows[i].0 != act { i += 1 }
+    if i == a.glows.len() {
+        if !on { return 0.0 }
+        a.glows.push((act, 0.0))
+    }
+    let v = a.toward(a.glows[i].1, on, 0.08)
+    a.glows[i].1 = v
+    if v == 0.0 { let _ = a.glows.swap_remove(i) catch { _ => return v } }
+    v
+}
+/// Moves `v` to 1 or 0 within `span` seconds and asks for another frame until it is there.
+fn App.toward(mut a: App, v: f32, on: bool, span: f32) -> f32 {
+    let to: f32 = if on { 1.0 } else { 0.0 }
+    if !a.motion || v == to { return to }
+    let n = limit(if on { v + a.step / span } else { v - a.step / span }, 0.0, 1.0)
+    if n != to { a.moving = true }
+    n
+}
+fn ease(v: f32) -> f32 { v * v * (3.0 - 2.0 * v) }
+/// Icon button centred on `x`, `y`.
+fn App.tool(mut a: App, x: f32, b: Box4, i: Icon, size: f32, act: Act, tip: str, on: bool, live: bool) needs { Ui } {
+    let q = at((x - a.u(22.0)).round(), b.y + a.u(6.0), a.u(44.0), a.u(40.0))
+    let st = a.area(q, act, tip, live)
+    if live { a.shade(q, st, a.u(5.0)) }
+    a.g.icon(i, q, size, if !live { OFF } else if on { ACCENT } else { TEXT }, 1.95)
+    a.ring(q, act)
+}
+fn App.tip_for(a: App, c: Cmd) -> str {
+    let k = a.set.key_text(c)
+    if k.len() > 0 { "${cmd_name(c)} ($k)" } else { cmd_name(c) }
+}
+fn App.flat(mut a: App, b: Box4, text: str, act: Act, on: bool, live: bool) needs { Ui } {
+    let st = a.area(b, act, "", live)
+    a.g.round(b, a.u(4.0), if on { SELECT } else if live && st == 2 { PRESS } else if live && st == 1 { HOVER } else { BAR })
+    a.g.border(b, a.u(4.0), if on { ACCENT } else { SEP_SIDE }, if on { a.u(1.4) } else { a.u(1.0) })
+    let _ = a.g.text(text, b, TS, if live { TEXT } else { OFF }, .Center)
+    a.ring(b, act)
+}
+
+pub fn App.arrange(mut a: App) {
+    let w = a.w
+    let h = a.h
+    let none = at(0.0, 0.0, 0.0, 0.0)
+    let bare = a.fullscreen || a.borderless
+    let top = 0.0f32
+    let title = none
+    let tools = none
+    let status = none
+    if !bare {
+        title = at(0.0, 0.0, w, a.u(39.0))
+        top = title.h
+        if !a.minimal {
+            tools = at(0.0, top, w, a.u(53.0))
+            top += tools.h
+        }
+    }
+    let bottom = h
+    if !bare && !a.minimal && a.set.on("show_status") {
+        status = at(0.0, h - a.u(40.0), w, a.u(40.0))
+        bottom -= status.h
+    }
+    let side = none
+    let right = w
+    a.side_t = a.toward(a.side_t, a.side, 0.14)
+    a.film_t = a.toward(a.film_t, a.film, 0.14)
+    if a.side_t > 0.0 && !bare {
+        let sw = a.u(a.set.get("side_width").to_f32() + 1.0)
+        let most = (w * 0.5).round()
+        let sw1 = if sw > most { most } else { sw }
+        side = at(w - (sw1 * ease(a.side_t)).round(), top, sw1, bottom - top)
+        right = side.x
+    }
+    let film = none
+    if a.film_t > 0.0 && !bare {
+        let shown = (a.u(107.0) * ease(a.film_t)).round()
+        film = at(0.0, bottom - shown, right, a.u(107.0))
+        bottom -= shown
+    }
+    let media = none
+    if a.player.on && (!a.fullscreen || a.overlay) && !(a.minimal && a.player.kind == 3) {
+        media = at(0.0, bottom - a.u(56.0), right, a.u(56.0))
+        if !bare { bottom -= media.h }
+    }
+    if a.borderless && !a.fullscreen && a.my >= 0.0 && a.my < a.u(39.0) { title = at(0.0, 0.0, w, a.u(39.0)) }
+    if a.fullscreen && a.overlay { tools = at(0.0, 0.0, w, a.u(53.0)) }
+    let low = if bottom < top + 1.0 { top + 1.0 } else { bottom }
+    a.l = Layout { title, tools, image: at(0.0, top, right, low - top), side, film, status, media }
+}
+
+/// Draws the whole window. False means the graphics device is gone.
+pub fn App.paint(mut a: App) -> bool needs { Ui } {
+    a.dirty = false
+    a.hits.clear()
+    a.tips.clear()
+    a.rows.clear()
+    a.labels.clear()
+    a.moving = false
+    let now = kova.sys.now_us()
+    a.step = limit((now - a.painted_at).to_f32() / 1_000_000.0, 0.0, 0.02)
+    a.painted_at = now
+    a.arrange()
+    a.settle()
+    a.g.light = false
+    a.g.begin(BG)
+    let _ = a.area(a.l.image, .Picture, "", false)
+    a.draw_canvas()
+    // Texts on the canvas follow its brightness, whatever the theme is.
+    a.g.light = a.canvas_color() & 255 > 128
+    a.paint_state()
+    a.g.light = a.light
+    if a.l.media.h > 0.0 { a.paint_media() }
+    if a.l.film.h > 0.0 { a.paint_film() }
+    if a.l.side.w > 0.0 { a.paint_side() }
+    if a.l.status.h > 0.0 { a.paint_status() }
+    if a.l.tools.h > 0.0 { a.paint_tools() }
+    if a.l.title.h > 0.0 { a.paint_title() }
+    a.paint_toast()
+    a.paint_dialog()
+    a.paint_popup()
+    a.paint_tip()
+    if a.moving { a.dirty = true }
+    a.g.finish(1)
+}
+
+const LOGO: str = "M62 58 H98 V119 L157 58 H202 L134 127 L207 198 H158 L98 139 V198 H62 Z"
+const LOGO2: str = "M134 127 L207 198 H158 L98 139 Z"
+pub fn App.logo(mut a: App, b: Box4) needs { Ui } {
+    let s = b.w / 145.0
+    let one = a.g.geometry(LOGO, true)
+    let two = a.g.geometry(LOGO2, true)
+    a.g.transform(kova.sys.Matrix { a: s, b: 0.0, c: 0.0, d: s, dx: b.x - 62.0 * s, dy: b.y - 58.0 * s })
+    a.g.shape(one, 0x2EA8F5)
+    a.g.shape(two, 0x1F7FD0)
+    a.g.transform(IDENTITY)
+    kova.sys.release(mut one)
+    kova.sys.release(mut two)
+}
+
+fn App.paint_title(mut a: App) needs { Ui } {
+    let b = a.l.title
+    let _ = a.area(b, .Nothing, "", false)
+    a.g.fill(b, BAR)
+    a.g.fill(at(0.0, b.h - a.u(1.0), b.w, a.u(1.0)), SEP)
+    let row = at(0.0, 0.0, b.w, a.u(34.0))
+    let ink = if a.active { TEXT } else { 0x9CA1A8u32 }
+    a.logo(at(a.u(17.0), a.u(8.5), a.u(21.0), a.u(20.0)))
+    let x = a.u(50.0)
+    x += a.g.text("Kova Image", at(x, 0.0, a.u(200.0), row.h), T15, ink) + a.u(35.0)
+    let names: [str; 5] = ["Datei", "Ansicht", "Bild", "Werkzeuge", "Hilfe"]
+    for i in 0..5u32 {
+        let name = names[i.to_u64()]
+        let w = a.g.measure(name, T15)
+        let q = at(x - a.u(12.0), a.u(4.0), w + a.u(24.0), a.u(30.0))
+        if q.r() > b.w - a.u(180.0) { break }
+        let st = a.area(q, .Title(i))
+        let open = if a.popup is .Some(p) { p.title == i.to_i32() } else { false }
+        if open { a.g.round(q, a.u(4.0), PRESS) } else { a.shade(q, st, a.u(4.0)) }
+        let _ = a.g.text(name, at(x, 0.0, w + 2.0, row.h), T15, ink)
+        a.ring(q, .Title(i))
+        x += w + a.u(28.0)
+    }
+    let name = name_of(a.want.path)
+    if name.len() > 0 {
+        let w = a.g.measure(name, T15)
+        let left = x + a.u(12.0)
+        let right = b.w - a.u(180.0)
+        let cx = b.w / 2.0 + a.u(8.5) - w / 2.0
+        let nx = if cx < left { left } else { cx }
+        if right > nx + a.u(20.0) { let _ = a.g.text(name, at(nx, 0.0, if nx + w > right { right - nx } else { w }, row.h), T15, ink) }
+    }
+    let bw = a.u(56.0)
+    let marks: [(Icon, Act, f32); 3] = [(.WinMin, .Minimize, 16.0f32), (if kova.sys.Win.is_zoomed(a.hwnd) != 0 { .WinRestore } else { .WinMax }, .Maximize, 16.0f32), (.Close, .Close, 17.0f32)]
+    for i in 0..3u64 {
+        let (icon, act, size) = marks[i]
+        let q = at(b.w - bw * (3 - i).to_f32(), 0.0, bw, b.h - a.u(1.0))
+        let st = a.area(q, act, "", false)
+        if st > 0 { a.g.fill(q, if act is .Close { if st == 2 { 0xA82A1E } else { 0xC42B1C } } else if st == 2 { PRESS } else { HOVER }) }
+        a.g.icon(icon, at(q.x, 0.0, bw, a.u(35.5)), size, ink, 1.5)
+    }
+}
+
+fn App.gap(a: App, x: f32, b: Box4) needs { Ui } { a.g.fill(at(x.round(), b.y + a.u(13.0), a.u(1.0), a.u(26.0)), 0x3A3D42) }
+
+fn App.paint_tools(mut a: App) needs { Ui } {
+    let b = a.l.tools
+    a.g.fill(b, BAR)
+    a.g.fill(at(b.x, b.b() - a.u(1.0), b.w, a.u(1.0)), SEP)
+    let k = a.g.k
+    let wide = b.w / k
+    let has = a.cur() < a.shots.len()
+    let some = a.list.count > 0
+    // Left group
+    let label = wide > 1080.0
+    let open = at(a.u(12.0), b.y + a.u(6.0), if label { a.u(112.0) } else { a.u(46.0) }, a.u(40.0))
+    let tip = a.tip_for(.Open)
+    let st = a.area(open, .Run(.Open), tip)
+    a.shade(open, st, a.u(5.0))
+    a.g.icon(.Folder, at(open.x, open.y, a.u(47.0), open.h), 26.0, TEXT, 1.9)
+    if label { let _ = a.g.text("Öffnen", at(a.u(61.0), b.y, a.u(70.0), b.h - 1.0), T15, TEXT) }
+    a.ring(open, .Run(.Open))
+    let x = if label { 0.0f32 } else { - a.u(74.0) }
+    a.gap(x + a.u(164.0), b)
+    let tip1 = a.tip_for(.Prev)
+    let tip2 = a.tip_for(.Next)
+    a.tool(x + a.u(215.5), b, .Prev, 25.0, .Run(.Prev), tip1, false, some)
+    let place = if a.list.count > 0 && a.index >= 0 { "${a.index + 1} / ${a.list.count}" } else { "" }
+    let pw = a.g.measure(place, T15)
+    let room = if pw > a.u(76.0) { pw - a.u(76.0) } else { 0.0 }
+    let _ = a.g.text(place, at(x + a.u(245.0), b.y, a.u(100.0) + room, b.h - 1.0), T15, TEXT, .Center)
+    a.tool(x + a.u(372.0) + room, b, .Next, 25.0, .Run(.Next), tip2, false, some)
+    let left = x + a.u(394.0) + room
+    // Right group, from the edge
+    let r = b.w
+    let compact = wide < 760.0
+    a.tool(r - a.u(39.5), b, .Gear, 30.5, .Run(.Settings), a.tip_for(.Settings), a.dlg is .Settings, true)
+    a.tool(r - a.u(99.5), b, .Full, 26.5, .Run(.Fullscreen), a.tip_for(.Fullscreen), false, true)
+    let info = r - a.u(172.5)
+    let right = r - a.u(200.0)
+    if !a.fullscreen {
+        a.gap(r - a.u(136.0), b)
+        let on = a.side
+        a.tool(info, b, .Info, 29.0, .Run(.Info), a.tip_for(.Info), on, true)
+        if on { a.g.fill(at(info - a.u(23.0), b.y + a.u(49.0), a.u(47.0), a.u(3.0)), ACCENT) }
+        a.tool(r - a.u(235.5), b, .Film, 28.0, .Run(.Film), a.tip_for(.Film), a.film && false, true)
+        if a.film && !on { a.g.fill(at(r - a.u(258.5), b.y + a.u(49.0), a.u(47.0), a.u(3.0)), ACCENT) }
+        right = r - a.u(262.0)
+    }
+    if !compact {
+        a.gap(r - a.u(274.0), b)
+        a.tool(r - a.u(309.5), b, .Trash, 28.5, .Run(.Delete), a.tip_for(.Delete), false, has)
+        let loved = a.is_favorite()
+        a.tool(r - a.u(369.5), b, .Heart, 28.0, .Run(.Favorite), a.tip_for(.Favorite), loved, has)
+        if loved { a.g.icon(.Heart, at(r - a.u(369.5) - a.u(22.0), b.y + a.u(6.0), a.u(44.0), a.u(40.0)), 28.0, ACCENT, 1.75, true) }
+        right = r - a.u(396.0)
+    }
+    // Middle group: the last entries give way first.
+    let c = b.w / 2.0
+    let ends: [f32; 5] = [- 37.0, 37.0, 103.0, 180.0, 243.0]
+    let show: u64 = 0
+    let shift = 0.0f32
+    for i in 0..5u64 {
+        let width = ends[i] + 250.0
+        if left + a.u(width) <= right { show = i + 1 }
+    }
+    if show == 0 { return }
+    let start = c - a.u(250.0)
+    let end = c + a.u(ends[show - 1])
+    if start < left { shift = left - start } else if end > right { shift = right - end }
+    let m = c + shift
+    a.tool(m - a.u(224.5), b, .Minus, 29.5, .Run(.ZoomOut), a.tip_for(.ZoomOut), false, has)
+    let zb = at((m - a.u(188.0)).round(), b.y + a.u(10.0), a.u(91.0), a.u(33.0))
+    let zs = a.area(zb, .ZoomMenu, "Zoomstufe wählen", has)
+    if zs > 0 && has { a.g.round(zb, a.u(4.0), if zs == 2 { PRESS } else { HOVER }) }
+    a.g.border(zb, a.u(4.0), 0x34373C, a.u(1.0))
+    let z = (a.scale() * 100.0).round().to_u32()
+    let _ = a.g.text(if has { "$z %" } else { "100 %" }, at(zb.x + a.u(8.0), b.y, a.u(60.0), b.h - 1.0), T15, if has { TEXT } else { OFF }, .Center)
+    a.g.icon(.Down, at(zb.x + a.u(64.0), zb.y, a.u(20.0), zb.h), 13.0, TEXT2, 1.4)
+    a.ring(zb, .ZoomMenu)
+    a.tool(m - a.u(60.5), b, .Plus, 29.5, .Run(.ZoomIn), a.tip_for(.ZoomIn), false, has)
+    if show > 1 {
+        a.gap(m - a.u(25.0), b)
+        a.tool(m + a.u(13.0), b, .Fit, 29.0, .Run(.Fit), a.tip_for(.Fit), false, has)
+    }
+    if show > 2 { a.tool(m + a.u(78.5), b, .Actual, 28.0, .Run(.Actual), a.tip_for(.Actual), false, has) }
+    if show > 3 {
+        a.gap(m + a.u(117.0), b)
+        a.tool(m + a.u(155.0), b, .Rotate, 28.0, .Run(.TurnRight), a.tip_for(.TurnRight), false, has)
+    }
+    if show > 4 { a.tool(m + a.u(217.5), b, .Compare, 28.0, .Run(.Compare), a.tip_for(.Compare), a.compare, has) }
+}
+
+pub fn size_text(n: u64) -> str {
+    if n < 1024 { return "$n Byte" }
+    let v = n.to_f64() / 1024.0
+    let units: [str; 4] = ["KB", "MB", "GB", "TB"]
+    let i: u64 = 0
+    while v >= 1000.0 && i < 3 {
+        v = v / 1024.0
+        i += 1
+    }
+    "${decimal(v, if v >= 100.0 { 0 } else if v >= 10.0 { 1 } else { 2 })} ${units[i]}"
+}
+/// German notation with a decimal comma.
+pub fn decimal(v: f64, places: u32) -> str {
+    let p: f64 = 1.0
+    for _ in 0..places { p = p * 10.0 }
+    let n = (v.abs() * p).round().to_u64()
+    let whole = n / p.to_u64()
+    let s = if v < 0.0 { "-$whole" } else { "$whole" }
+    if places == 0 { return s }
+    let part = "${n % p.to_u64()}"
+    while part.len() < places.to_u64() { part = "0$part" }
+    "$s,$part"
+}
+pub fn time_text(sec: f64) -> str {
+    let t = if sec > 0.0 { sec.to_u64() } else { 0u64 }
+    let s = if t % 60 < 10 { "0${t % 60}" } else { "${t % 60}" }
+    if t >= 3600 {
+        let m = t / 60 % 60
+        return if m < 10 { "${t / 3600}:0$m:$s" } else { "${t / 3600}:$m:$s" }
+    }
+    "${t / 60}:$s"
+}
+test "numbers use german notation" {
+    assert size_text(6_102_712) == "5,82 MB"
+    assert size_text(512) == "512 Byte"
+    assert decimal(0.05, 1) == "0,1"
+    assert time_text(3725.0) == "1:02:05"
+    assert time_text(65.9) == "1:05"
+}
+
+pub fn App.renderer(a: App) -> str { if a.g.software { "Direct3D 11 (Software)" } else { "Direct3D 11" } }
+
+/// Folder names shown in the status bar, from the outermost to the current one.
+pub fn App.crumbs(a: App) -> Vec<(str, str)> {
+    let v: Vec<(str, str)> = []
+    let path = a.folder.clone()
+    while path.len() > 0 && v.len() < 3 {
+        let name = name_of(path)
+        if name.len() == 0 {
+            v.push((path.clone(), path.clone()))
+            break
+        }
+        // Windows shows its own name for the pictures folder.
+        let label = if name == "Pictures" { "Bilder" } else { name.clone() }
+        v.push((label, path.clone()))
+        let up = folder_of(path)
+        if up == path { break }
+        path = up
+    }
+    v.reverse()
+    v
+}
+
+fn App.paint_status(mut a: App) needs { Ui } {
+    let b = a.l.status
+    a.g.fill(b, BAR)
+    a.g.fill(at(0.0, b.y, b.w, a.u(1.0)), SEP_SIDE)
+    let row = at(0.0, b.y - a.u(2.0), b.w, b.h)
+    let start = (b.w / 2.0 - a.u(173.0)).round()
+    let i = a.cur()
+    let size = a.list.size(if a.index >= 0 { a.index.to_u32() } else { 0xFFFF_FFFFu32 })
+    let (sw, sh) = a.source()
+    let mid: Vec<str> = []
+    if i < a.shots.len() {
+        if sw > 0.0 { mid.push("${sw.to_u32()} × ${sh.to_u32()} px") }
+        if size > 0 { mid.push(size_text(size)) }
+        if a.shots[i].format.len() > 0 { mid.push(a.shots[i].format.clone()) }
+    }
+    if a.waiting && a.want.path.len() > 0 && kova.sys.now_us() - a.want_at > 250_000 { mid = ["Wird geladen"] }
+    let ms = if a.shown_ms > 0.0 && i < a.shots.len() { "${(a.shown_ms + 0.5).to_u32()} ms" } else { "" }
+    let mw = a.g.measure(ms, T14)
+    let rx = b.w - a.u(16.0)
+    if mw > 0.0 {
+        let q = at(rx - mw, row.y, mw, row.h)
+        let _ = a.g.text(ms, q, T14, TEXT)
+        let _ = a.area(q, .Nothing, "Zeit vom Öffnen bis zur Anzeige", false)
+        rx -= mw + a.u(44.0)
+    }
+    let name = a.renderer()
+    let nw = a.g.measure(name, T14)
+    let x = a.u(60.0)
+    let need = start + a.u(300.0)
+    if rx - nw > need || i >= a.shots.len() {
+        let q = at(rx - nw, row.y, nw, row.h)
+        let _ = a.g.text(name, q, T14, TEXT)
+        let tip = "Zeichnet mit ${a.g.adapter}"
+        let _ = a.area(q, .Nothing, tip, false)
+        rx -= nw + a.u(30.0)
+    }
+    let mx = start
+    for t in mid {
+        let w = a.g.measure(t, T14)
+        if mx + w > rx { break }
+        let _ = a.g.text(t, at(mx, row.y, w, row.h), T14, TEXT)
+        mx += w + a.u(40.0)
+    }
+    let stop = if mid.len() > 0 { start - a.u(20.0) } else { rx }
+    let fold = at(a.u(8.0), b.y + a.u(5.0), a.u(40.0), a.u(30.0))
+    let st = a.area(fold, .Run(.Reveal), "Im Explorer anzeigen")
+    a.shade(fold, st, a.u(4.0))
+    a.g.icon(.Folder, at(fold.x, row.y, fold.w, row.h), 22.5, TEXT2, 1.5)
+    let list = a.crumbs()
+    // The folder itself counts most, so outer folders give way first.
+    let from = list.len()
+    let used = 0.0f32
+    while from > 0 {
+        used += a.g.measure(list[from - 1].0, T14) + a.u(39.0)
+        if used > stop - x + a.u(39.0) && from < list.len() { break }
+        from -= 1
+    }
+    for j in from..list.len() {
+        let (label, path) = list[j]
+        let w = a.g.measure(label, T14)
+        let room = stop - x
+        if room < a.u(30.0) { break }
+        let q = at(x, row.y, if w > room { room } else { w }, row.h)
+        let s = a.area(at(q.x - a.u(5.0), b.y + a.u(5.0), q.w + a.u(10.0), a.u(30.0)), .Crumb(j.to_u32()), path)
+        a.shade(at(q.x - a.u(5.0), b.y + a.u(5.0), q.w + a.u(10.0), a.u(30.0)), s, a.u(4.0))
+        let _ = a.g.text(label, q, T14, TEXT)
+        x += q.w
+        if j + 1 < list.len() {
+            a.g.icon(.Right, at(x + a.u(9.0), row.y, a.u(18.0), row.h), 12.5, TEXT2, 1.4)
+            x += a.u(39.0)
+        }
+    }
+}
+
+/// How far the strip scrolls. Nothing to scroll gives a value below zero.
+pub fn App.film_max(a: App) -> f32 { FILM_PITCH * a.g.k * a.list.count.to_f32() - a.l.film.w + a.u(24.0) }
+fn App.paint_film(mut a: App) needs { Ui } {
+    let b = a.l.film
+    a.g.fill(b, FILM)
+    a.g.fill(at(b.x, b.y, b.w, a.u(1.0)), SEP_FILM)
+    let _ = a.area(b, .Panel, "", false)
+    if a.list.count == 0 { return }
+    let pitch = FILM_PITCH * a.g.k
+    let all = pitch * a.list.count.to_f32()
+    let max = a.film_max()
+    if a.film_at < 0.0 {
+        let c = if a.index > 0 { a.index.to_f32() } else { 0.0 }
+        // Whole pictures only: the current one takes the middle place.
+        let fits = ((b.w - a.u(11.0)) / pitch).floor()
+        a.film_at = (c - (fits / 2.0).floor()) * pitch
+        a.film_at = if max <= 0.0 { 0.0 } else { limit(a.film_at, 0.0, max) }
+    }
+    let base = if max <= 0.0 { ((b.w - all) / 2.0).round() } else { a.u(17.0) }
+    let tw = a.u(109.0)
+    let th = a.u(82.0)
+    a.g.clip(at(b.x + a.u(13.0), b.y, b.w - a.u(13.0), b.h))
+    let first = ((a.film_at - pitch) / pitch).to_i64()
+    let n = (b.w / pitch).to_i64() + 3
+    for i in first..first + n {
+        if i < 0 || i >= a.list.count.to_i64() { continue }
+        let x = (base + i.to_f32() * pitch - a.film_at).round()
+        let q = at(x, b.y + a.u(12.0), tw, th)
+        if q.r() < 0.0 || q.x > b.w { continue }
+        let act: Act = .Film(i.to_u32())
+        let st = a.area(q, act, "${a.list.name(i.to_u32())}, ${size_text(a.list.size(i.to_u32()))}", false)
+        a.paint_thumb(i.to_u32(), q)
+        if i == a.index { a.g.border(q.inset(- a.u(3.0)), a.u(3.0), ACCENT, a.u(3.0)) } else if st > 0 { a.g.border(q, a.u(2.0), 0x8A9098, a.u(1.5)) }
+    }
+    a.g.unclip()
+}
+fn App.paint_thumb(mut a: App, i: u32, q: Box4) needs { Ui } {
+    a.clock += 1
+    let now = a.clock
+    let at_index = a.thumbs.index_of_opt(i)
+    if at_index is .None {
+        a.g.fill(q, 0x1D1F23)
+        return
+    }
+    let (bmp, w, h, state, media) = a.thumb_bitmap(i, now)
+    if state != 1 || bmp == 0 {
+        a.g.fill(q, 0x1D1F23)
+        a.g.icon(if state == 2 { if media == 2 { .Note } else { .Play } } else { .Picture }, q, 26.0, OFF, 1.4)
+        return
+    }
+    let tw = w.to_f32()
+    let thh = h.to_f32()
+    // Fill the frame and cut the overhang, except for very narrow pictures.
+    let s = if q.w / tw > q.h / thh { q.w / tw } else { q.h / thh }
+    let sw = q.w / s
+    let sh = q.h / s
+    a.g.fill(q, 0x1D1F23)
+    if tw / thh > 4.0 || thh / tw > 4.0 {
+        let f = if q.w / tw < q.h / thh { q.w / tw } else { q.h / thh }
+        a.g.image(bmp, at(q.x + (q.w - tw * f) / 2.0, q.y + (q.h - thh * f) / 2.0, tw * f, thh * f), at(0.0, 0.0, tw, thh), 5)
+        return
+    }
+    a.g.image(bmp, q, at((tw - sw) / 2.0, (thh - sh) / 2.0, sw, sh), 5)
+}
+fn App.thumb_bitmap(mut a: App, i: u32, now: u64) -> (u64, u32, u32, u32, u32) needs { Ui } {
+    let t = a.thumbs.take_or(i, Thumb {})
+    t.used = now
+    if t.state == 1 && t.bmp == 0 { t.bmp = a.g.bitmap(kova.sys.Win.addr8(t.px, 0, 0), t.w * 4, t.w, t.h, false) }
+    let r = (t.bmp, t.w, t.h, t.state, t.media)
+    let _ = a.thumbs.put(i, move t)
+    r
+}
+
+/// Empty window, errors and audio without a picture.
+fn App.paint_state(mut a: App) needs { Ui } {
+    let b = a.l.image
+    let i = a.cur()
+    let mid = b.y + b.h / 2.0
+    if i >= a.shots.len() {
+        if a.want.path.len() > 0 { return }
+        a.g.icon(.Picture, at(b.x, mid - a.u(110.0), b.w, a.u(64.0)), 56.0, OFF, 1.2)
+        let _ = a.g.text("Datei hierher ziehen oder öffnen", at(b.x, mid - a.u(30.0), b.w, a.u(30.0)), T15, TEXT2, .Center)
+        let q = at((b.x + b.w / 2.0 - a.u(60.0)).round(), (mid + a.u(16.0)).round(), a.u(120.0), a.u(36.0))
+        a.flat(q, "Öffnen", .Run(.Open), true, true)
+        return
+    }
+    if a.shots[i].fault is .Some(f) {
+        let what = fault_text(f.0, f.1)
+        a.g.icon(.Warn, at(b.x, mid - a.u(110.0), b.w, a.u(56.0)), 46.0, WARN, 1.3)
+        let _ = a.g.text(name_of(a.shots[i].key.path), at(b.x + a.u(20.0), mid - a.u(44.0), b.w - a.u(40.0), a.u(28.0)), TB, TEXT, .Center)
+        let _ = a.g.text(what, at(b.x + a.u(20.0), mid - a.u(14.0), b.w - a.u(40.0), a.u(26.0)), T14, TEXT2, .Center)
+        let x = (b.x + b.w / 2.0).round()
+        a.flat(at(x - a.u(136.0), (mid + a.u(26.0)).round(), a.u(130.0), a.u(36.0)), "Details", .Run(.Errors), false, true)
+        a.flat(at(x + a.u(6.0), (mid + a.u(26.0)).round(), a.u(130.0), a.u(36.0)), "Neu laden", .Run(.Reload), false, true)
+        return
+    }
+    if a.player.on && a.player.kind == 2 && !a.player.frame { a.g.icon(.Note, at(b.x, mid - a.u(120.0), b.w, a.u(110.0)), 90.0, OFF, 0.9) }
+    if a.player.on && a.player.kind == 2 {
+        let t = if a.player.title.len() > 0 { a.player.title.clone() } else { name_of(a.want.path) }
+        let y = if a.player.frame { b.b() - a.u(76.0) } else { mid + a.u(10.0) }
+        if a.player.frame { a.g.fill(at(b.x, y - a.u(8.0), b.w, a.u(84.0)), 0x101114, 0.8) }
+        let _ = a.g.text(t, at(b.x + a.u(20.0), y, b.w - a.u(40.0), a.u(30.0)), TB, TEXT, .Center)
+        let by = if a.player.artist.len() > 0 && a.player.album.len() > 0 { "${a.player.artist}, ${a.player.album}" } else { "${a.player.artist}${a.player.album}" }
+        let _ = a.g.text(by, at(b.x + a.u(20.0), y + a.u(30.0), b.w - a.u(40.0), a.u(26.0)), T14, TEXT2, .Center)
+    }
+}
+
+fn App.paint_media(mut a: App) needs { Ui } {
+    let b = a.l.media
+    a.g.fill(b, FILM, if a.fullscreen { 0.86 } else { 1.0 })
+    a.g.fill(at(b.x, b.y, b.w, a.u(1.0)), SEP_FILM)
+    let _ = a.area(b, .Panel, "", false)
+    let y = b.y - a.u(6.0) + (b.h - a.u(40.0)) / 2.0
+    let row = at(b.x, y, b.w, b.h)
+    let kind = a.player.kind
+    let x = b.x + a.u(34.0)
+    if kind != 2 {
+        a.tool(x, row, .StepBack, 20.0, .Run(.StepBack), a.tip_for(.StepBack), false, true)
+        x += a.u(44.0)
+    }
+    a.tool(x, row, if a.player.paused || a.player.ended { .Play } else { .Pause }, 23.0, .Run(.Play), a.tip_for(.Play), false, true)
+    x += a.u(44.0)
+    if kind != 2 {
+        a.tool(x, row, .StepOn, 20.0, .Run(.StepOn), a.tip_for(.StepOn), false, true)
+        x += a.u(44.0)
+    }
+    let r = b.r() - a.u(34.0)
+    a.tool(r, row, .Loop, 21.0, .Run(.Loop), a.tip_for(.Loop), a.player.looping, true)
+    r -= a.u(56.0)
+    let sq = at(r - a.u(24.0), b.y + a.u(12.0), a.u(56.0), a.u(32.0))
+    let st = a.area(sq, .SpeedMenu, "Geschwindigkeit")
+    a.shade(sq, st, a.u(4.0))
+    let _ = a.g.text("${trim_number(a.player.rate)}×", sq, T14, TEXT, .Center)
+    r -= a.u(36.0)
+    if kind != 3 && b.w > a.u(620.0) {
+        let vb = at(r - a.u(96.0), b.y + a.u(12.0), a.u(90.0), a.u(32.0))
+        let v = a.set.get("volume").to_f32() / 100.0
+        a.track(vb, .Volume, if a.set.on("muted") { 0.0 } else { v })
+        r -= a.u(120.0)
+        a.tool(r, row, if a.set.on("muted") { .Mute } else { .Sound }, 22.0, .Run(.Mute), a.tip_for(.Mute), false, true)
+        r -= a.u(30.0)
+    }
+    let t = if kind == 3 { "Bild ${a.player.index + 1}${if a.shot_frames() > 1 { " / ${a.shot_frames()}" } else { "" }}" } else { "${time_text(a.player.pos)} / ${time_text(a.player.duration)}" }
+    let tw = a.g.measure(t, T14)
+    let _ = a.g.text(t, at(r - tw, b.y, tw, b.h), T14, TEXT2)
+    r -= tw + a.u(18.0)
+    if kind != 3 && r > x + a.u(40.0) {
+        let f = if a.player.duration > 0.0 { (a.player.pos / a.player.duration).to_f32() } else { 0.0 }
+        a.track(at(x - a.u(8.0), b.y + a.u(12.0), r - x + a.u(8.0), a.u(32.0)), .Seek, limit(f, 0.0, 1.0))
+    }
+}
+fn App.shot_frames(a: App) -> u32 {
+    let i = a.cur()
+    if i < a.shots.len() { a.shots[i].frames } else { 0 }
+}
+pub fn trim_number(v: f64) -> str {
+    let s = decimal(v, 2)
+    while s.ends_with("0") { s = s[0..s.len() - 1].clone() }
+    if s.ends_with(",") { s = s[0..s.len() - 1].clone() }
+    s
+}
+/// Horizontal slider with its value between 0 and 1.
+fn App.track(mut a: App, b: Box4, act: Act, v: f32) needs { Ui } {
+    let st = a.area(b, act, "", true)
+    let y = (b.y + b.h / 2.0).round()
+    let r = a.u(6.0)
+    let x = b.x + r
+    let w = b.w - 2.0 * r
+    a.g.round(at(x, y - a.u(2.0), w, a.u(4.0)), a.u(2.0), 0x3A3E44)
+    a.g.round(at(x, y - a.u(2.0), w * v, a.u(4.0)), a.u(2.0), ACCENT)
+    a.g.disc(x + w * v, y, if st > 0 { a.u(7.0) } else { a.u(5.5) }, TEXT)
+    a.ring(b, act)
+}
+
+fn App.paint_toast(mut a: App) needs { Ui } {
+    if a.toast.len() == 0 { return }
+    let t = a.toast.clone()
+    let w = a.g.measure(t, T14)
+    let b = a.l.image
+    let most = b.w - a.u(60.0)
+    let tw = if w > most { most } else { w }
+    let q = at((b.x + (b.w - tw) / 2.0 - a.u(16.0)).round(), b.b() - a.u(60.0), tw + a.u(32.0), a.u(38.0))
+    a.g.round(q, a.u(6.0), POPUP)
+    a.g.border(q, a.u(6.0), BORDER, a.u(1.0))
+    let _ = a.g.text(t, at(q.x + a.u(16.0), q.y, tw + 1.0, q.h), T14, TEXT)
+}
+
+fn App.paint_tip(mut a: App) needs { Ui } {
+    if !a.tip_on || !(a.down is .Nothing) { return }
+    let t = ""
+    let b = at(0.0, 0.0, 0.0, 0.0)
+    for h in a.hits {
+        if h.b.has(a.mx, a.my) {
+            t = if h.tip > 0 { a.tips[h.tip.to_u64() - 1].clone() } else { "" }
+            b = h.b
+        }
+    }
+    if t.len() == 0 { return }
+    let w = a.g.measure(t, T13)
+    let most = a.w - a.u(40.0)
+    let tw = if w > most { most } else { w }
+    let x = limit(a.mx - tw / 2.0, a.u(6.0), a.w - tw - a.u(26.0))
+    let y = b.b() + a.u(8.0)
+    if y + a.u(32.0) > a.h { y = b.y - a.u(38.0) }
+    let q = at(x.round(), y.round(), tw + a.u(20.0), a.u(30.0))
+    a.g.round(q, a.u(4.0), 0x26282D)
+    a.g.border(q, a.u(4.0), BORDER, a.u(1.0))
+    let _ = a.g.text(t, at(q.x + a.u(10.0), q.y, tw + 1.0, q.h), T13, TEXT)
+}

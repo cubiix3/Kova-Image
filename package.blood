@@ -1,0 +1,22 @@
+Package {
+    name: "kova"
+    version: "1.0.0"
+    src: "src"
+    entry: "kova.main"
+    toolchain: "0.0.28"
+    ffi: Ffi {
+        symbols: ["*", "@indirect"]
+        windows: Link {
+            libs: ["user32", "gdi32", "d3d11", "d2d1", "dwrite", "dxgi", "dwmapi", "ole32", "shell32", "shlwapi", "comdlg32", "advapi32", "uuid", "oleaut32", "oleacc", "turbojpeg", "spng", "lcms2", "avrt", "avformat", "avcodec", "avutil", "swscale", "swresample", "bcdec", "openjp2", "libwebp", "libwebpdemux", "tiff", "avif", "heif", "jxl", "jxl_threads", "deflate", "resvg", "OpenEXRCore-3_5", "raw_r", "ktx"]
+            lib_dirs: ["build/deps/lib"]
+            ld_flags: ["-Wl,/DELAYLOAD:oleacc.dll", "-Wl,/DELAYLOAD:turbojpeg.dll", "-Wl,/DELAYLOAD:spng.dll", "-Wl,/DELAYLOAD:lcms2-2.dll", "-Wl,/DELAYLOAD:avformat-63.dll", "-Wl,/DELAYLOAD:avcodec-63.dll", "-Wl,/DELAYLOAD:avutil-61.dll", "-Wl,/DELAYLOAD:swscale-10.dll", "-Wl,/DELAYLOAD:swresample-7.dll", "-Wl,/DELAYLOAD:bcdec.dll", "-Wl,/DELAYLOAD:openjp2.dll", "-Wl,/DELAYLOAD:libwebp.dll", "-Wl,/DELAYLOAD:libwebpdemux.dll", "-Wl,/DELAYLOAD:tiff.dll", "-Wl,/DELAYLOAD:avif.dll", "-Wl,/DELAYLOAD:heif.dll", "-Wl,/DELAYLOAD:jxl.dll", "-Wl,/DELAYLOAD:jxl_threads.dll", "-Wl,/DELAYLOAD:deflate.dll", "-Wl,/DELAYLOAD:resvg.dll", "-Wl,/DELAYLOAD:OpenEXRCore-3_5.dll", "-Wl,/DELAYLOAD:raw_r.dll", "-Wl,/DELAYLOAD:ktx.dll"]
+        }
+    }
+    windows: Windows {
+        icon: "assets/kova.ico"
+        product: "Kova Image"
+        description: "Kova Image"
+        company: "Kova Contributors"
+        copyright: "Kova Contributors, MIT OR Apache-2.0"
+    }
+}

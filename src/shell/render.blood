@@ -1,0 +1,87 @@
+namespace kova.shell
+
+/// Decodes a picture for a preview: at most `side` pixels on the longer side, premultiplied BGRA from the top.
+pub fn render_thumbnail(d: [u8], side: u32, name: str, live: u64) -> Option<(u32, u32, Vec<u32>)> needs { kova.sys.Raw, kova.image.Kern, kova.image.Cms, kova.codec.Codecs, std.tasks.Tasks } {
+    let want = kova.codec.Want { path: name.clone(), side, budget: 1_073_741_824, threads: 1, live }
+    let p = kova.codec.Picture {}
+    defer p.drop_pixels()
+    kova.codec.open(d, want, mut p) catch { _ => return .None }
+    kova.image.finish(mut p, want) catch { _ => return .None }
+    if p.bits == 0 || p.w == 0 || p.h == 0 { return .None }
+    // The smallest halved level that still has enough pixels.
+    let at = p.bits
+    let w = p.w
+    let h = p.h
+    let long = if w > h { w } else { h }
+    while (w > 256 || h > 256) && (long + 1) / 2 >= side {
+        at += w.to_u64() * h.to_u64() * 4
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+        long = (long + 1) / 2
+    }
+    let k = if long > side { side.to_f64() / long.to_f64() } else { 1.0 }
+    let ow = fitted(w, k)
+    let oh = fitted(h, k)
+    let px = shrink(kova.sys.bytes_at(at, w.to_u64() * h.to_u64() * 4), w, h, ow, oh)
+    // A damaged file can decode to nothing at all. The normal icon says more than an empty preview.
+    for v in px { if v != 0 { return .Some((ow, oh, px)) } }
+    .None
+}
+fn fitted(n: u32, k: f64) -> u32 {
+    let v = (n.to_f64() * k).round().to_u32()
+    if v == 0 { 1 } else { v }
+}
+/// Area average. Straight BGRA in, premultiplied out.
+fn shrink(s: [u8], w: u32, h: u32, ow: u32, oh: u32) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(ow.to_u64() * oh.to_u64())
+    let kx = w.to_f64() / ow.to_f64()
+    let ky = h.to_f64() / oh.to_f64()
+    for y in 0..oh {
+        let y0 = y.to_f64() * ky
+        let y1 = y0 + ky
+        for x in 0..ow {
+            let x0 = x.to_f64() * kx
+            let x1 = x0 + kx
+            let b: f64 = 0.0
+            let g: f64 = 0.0
+            let r: f64 = 0.0
+            let a: f64 = 0.0
+            let j = y0.to_u64()
+            while j < h.to_u64() && j.to_f64() < y1 - 0.000001 {
+                let i = x0.to_u64()
+                while i < w.to_u64() && i.to_f64() < x1 - 0.000001 {
+                    let c = overlap(i, x0, x1) * overlap(j, y0, y1)
+                    let at = (j * w.to_u64() + i) * 4
+                    let m = s[at + 3].to_f64() * c
+                    b += s[at].to_f64() * m
+                    g += s[at + 1].to_f64() * m
+                    r += s[at + 2].to_f64() * m
+                    a += m
+                    i += 1
+                }
+                j += 1
+            }
+            let area = kx * ky
+            let n = 1.0 / (255.0 * area)
+            out.push(level(b * n) | (level(g * n) << 8) | (level(r * n) << 16) | (level(a / area) << 24))
+        }
+    }
+    out
+}
+@inline
+fn overlap(i: u64, a: f64, b: f64) -> f64 {
+    let lo = i.to_f64()
+    let hi = lo + 1.0
+    (if hi < b { hi } else { b }) - (if lo > a { lo } else { a })
+}
+@inline
+fn level(v: f64) -> u32 {
+    let n = (v + 0.5).to_u32()
+    if n > 255 { 255 } else { n }
+}
+
+test "shrinking averages colour by its alpha" {
+    // One opaque red and one invisible green pixel: half covered, pure red.
+    assert shrink([0, 0, 255, 255, 0, 255, 0, 0], 2, 1, 1, 1) == [0x8080_0000]
+    assert shrink([10, 20, 30, 255], 1, 1, 1, 1) == [0xFF1E_140A]
+}

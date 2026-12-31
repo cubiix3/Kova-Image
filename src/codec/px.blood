@@ -1,0 +1,378 @@
+namespace kova.codec
+
+/// How one stored row becomes one row of pixels.
+@derive(Copy, Eq) @repr(u32)
+pub enum RowOp {
+    /// Four bytes in the output's own order.
+    Same
+    /// Bytes at the offsets `a`, `step` bytes per pixel.
+    Bytes
+    /// Little endian words of `bits` with one mask per channel in `a`.
+    Fields
+    /// Palette numbers of `bits`, first pixel in the high bits.
+    Index
+    /// Palette numbers of `bits`, first pixel in the low bits.
+    IndexLow
+    /// Samples of `kind`, scaled by `k` and shifted by `b`. The only operation for deep output.
+    Samples
+    /// Two pixels in four bytes with shared chroma. `a` holds the places of Y0, U, Y1, V.
+    Yuv422
+    /// The same with red and blue shared: G0, R, G1, B.
+    Rgbg
+    /// Unsigned floats in 11, 11 and 10 bits, to float output.
+    Float11
+    /// Three 9 bit mantissas with one exponent, to float output.
+    Shared9
+}
+@derive(Copy, Eq) @repr(u32)
+pub enum Num { U8, S8, U16, S16, U32, S32, F16, F32, F64, S64 }
+
+/// Channel offsets with a meaning of their own.
+pub const ABSENT: u32 = 0xFFFF_FFFF
+pub const KEEP: u32 = 0xFFFF_FFFE
+
+@derive(Copy) @repr(C)
+pub struct Rows {
+    op: RowOp
+    w: u32
+    h: u32
+    /// Bytes from one stored row to the next.
+    st: u64
+    /// Bit 0: rows are stored bottom up. Bit 1: pixels are stored right to left.
+    flip: u32 = 0
+    bits: u32 = 8
+    step: u32 = 4
+    kind: Num = .U8
+    big: u32 = 0
+    /// Bytes per finished pixel: 4 BGRA8, 8 RGBA16, 16 RGBA float.
+    out: u32 = 4
+    /// R, G, B, A.
+    a: [u32; 4] = [0, 0, 0, 0]
+    k: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    b: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+}
+
+pub shareable extern service Px {
+    fn rows(s: u64, sn: u64, d: u64, dn: u64, pal: u64, pn: u64, r: Rows, y0: u32, y1: u32) = "kv_rows"
+    fn etc(s: u64, sn: u64, d: u64, dn: u64, mode: u32, line: u64) = "kv_etc"
+    fn flat(s: [u8], mut d: [f32], kind: u32, big: u32, step: u64) = "kv_flat"
+}
+
+/// Converts rows of `src` into the picture's buffer. Rows that the file does not contain stay empty.
+pub fn Picture.fill(p: Picture, src: [u8], pal: [u32], r: Rows, want: Want) needs { kova.sys.Raw, Px, std.tasks.Tasks } {
+    paint(p.buf, p.stride, addr(src), src.len(), pal, r, want.threads)
+}
+pub fn addr(d: [u8]) -> u64 needs { kova.sys.Win } { kova.sys.Win.addr8(d, 0, 0) }
+/// The same with addresses, split across threads when it is worth it.
+pub fn paint(dst: u64, row: u64, s: u64, sn: u64, pal: [u32], r: Rows, threads: u64) needs { kova.sys.Raw, Px, std.tasks.Tasks } {
+    let h = r.h.to_u64()
+    let pa = kova.sys.Win.addr32(pal, 0, 0)
+    let pn = pal.len()
+    let bands = if h * row < 1_048_576 || threads < 2 { 1u64 } else { threads * 2 }
+    if bands == 1 {
+        Px.rows(s, sn, dst, h * row, pa, pn, r, 0, r.h)
+        return
+    }
+    let step = (h + bands - 1) / bands
+    std.tasks.for_n_unordered(bands, threads) { i =>
+        let a = i * step
+        let b = if a + step < h { a + step } else { h }
+        if a < b { Px.rows(s, sn, dst + a * row, (b - a) * row, pa, pn, r, a.to_u32(), b.to_u32()) }
+    }
+}
+
+/// Plain samples of any type to floats, `step` bytes apart.
+@c_fn("kv_flat")
+fn flat(s: [u8], mut d: [f32], kind: u32, big: u32, step: u64) {
+    let kinds: [Num; 10] = [.U8, .S8, .U16, .S16, .U32, .S32, .F16, .F32, .F64, .S64]
+    if kind < 10 { load(s, 0, step, kinds[kind.to_u64()], big != 0, mut d) }
+}
+
+@c_fn("kv_rows") @overflow(wrap)
+fn rows(s: [u8], mut d: [u8], pal: [u32], r: Rows, y0: u32, y1: u32) {
+    let w = r.w.to_u64()
+    let row = w * r.out.to_u64()
+    let n = (y1 - y0).to_u64()
+    if row == 0 || d.len() < row * n { return }
+    let luts = if r.op is .Fields && small(r) { field_tables(r) } else { [] }
+    let line: Vec<f32> = []
+    if r.op is .Samples {
+        for _ in 0..w { line.push(0.0) }
+    }
+    for i in 0..n {
+        let y = y0.to_u64() + i
+        let at = (if r.flip & 1 != 0 { r.h.to_u64() - 1 - y } else { y }) * r.st
+        if at >= s.len() { continue }
+        let src = s[at..]
+        let o = i * row
+        match r.op {
+            .Same => { let _ = std.slice.copy_bytes(mut d[o..o + row], src[0..least(row, src.len())]) }
+            .Bytes => bytes(src, mut d[o..o + row], r)
+            .Fields => fields(src, mut d[o..o + row], r, luts)
+            .Index | .IndexLow => index(src, mut d[o..o + row], r, pal)
+            .Samples => samples(src, mut d[o..o + row], r, mut line)
+            .Yuv422 | .Rgbg => pairs(src, mut d[o..o + row], r)
+            .Float11 | .Shared9 => packed_floats(src, mut d[o..o + row], r.op is .Shared9)
+        }
+        if r.flip & 2 != 0 { mirror(mut d[o..o + row], r.out.to_u64()) }
+    }
+}
+
+fn mirror(mut d: [u8], px: u64) {
+    let n = d.len() / px
+    for x in 0..n / 2 {
+        for c in 0..px { d.swap(x * px + c, (n - 1 - x) * px + c) }
+    }
+}
+
+@overflow(wrap)
+fn bytes(s: [u8], mut d: [u8], r: Rows) {
+    let step = r.step.to_u64()
+    let n = least(d.len() / 4, s.len() / step)
+    let a = r.a
+    let (ro, go, bo, ao) = (a[0].to_u64(), a[1].to_u64(), a[2].to_u64(), a[3].to_u64())
+    if a[3] == ABSENT {
+        for x in 0..n {
+            let i = x * step
+            let k = x * 4
+            d[k] = s[i + bo]
+            d[k + 1] = s[i + go]
+            d[k + 2] = s[i + ro]
+            d[k + 3] = 255
+        }
+    } else {
+        for x in 0..n {
+            let i = x * step
+            let k = x * 4
+            d[k] = s[i + bo]
+            d[k + 1] = s[i + go]
+            d[k + 2] = s[i + ro]
+            d[k + 3] = s[i + ao]
+        }
+    }
+}
+
+/// Lowest set bit and number of bits from there to the highest one.
+pub fn span(m: u32) -> (u32, u32) {
+    if m == 0 { return (0, 0) }
+    let lo: u32 = 0
+    while (m >> lo) & 1 == 0 { lo += 1 }
+    let n: u32 = 0
+    while lo + n < 32 && m >> (lo + n) != 0 { n += 1 }
+    (lo, n)
+}
+fn small(r: Rows) -> bool {
+    for c in 0..4u64 { if span(r.a[c]).1 > 8 { return false } }
+    true
+}
+/// Every value a channel of up to 8 bits can have, as 8 bits. Order B, G, R, A.
+fn field_tables(r: Rows) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(1024)
+    let order: [u64; 4] = [2, 1, 0, 3]
+    for c in order {
+        let (_, n) = span(r.a[c])
+        let top: u32 = (1u32 << n) - 1
+        for i in 0..256u32 {
+            v.push(if top == 0 { if c == 3 { 255 } else { 0 } } else if i > top { 255 } else { ((i * 255 + top / 2) / top).to_u8() })
+        }
+    }
+    v
+}
+@inline @overflow(wrap)
+fn word(s: [u8], i: u64, n: u64) -> u32 {
+    if n == 2 { return s[i].to_u32() | (s[i + 1].to_u32() << 8) }
+    if n == 4 { return s[i].to_u32() | (s[i + 1].to_u32() << 8) | (s[i + 2].to_u32() << 16) | (s[i + 3].to_u32() << 24) }
+    if n == 1 { return s[i].to_u32() }
+    s[i].to_u32() | (s[i + 1].to_u32() << 8) | (s[i + 2].to_u32() << 16)
+}
+@overflow(wrap)
+fn fields(s: [u8], mut d: [u8], r: Rows, luts: [u8]) {
+    let step = ((r.bits + 7) / 8).to_u64()
+    let n = least(d.len() / 4, s.len() / step)
+    let m: [u32; 4] = [r.a[2], r.a[1], r.a[0], r.a[3]]
+    let sh: [u32; 4] = [span(m[0]).0, span(m[1]).0, span(m[2]).0, span(m[3]).0]
+    if luts.len() == 1024 {
+        for x in 0..n {
+            let v = word(s, x * step, step)
+            let k = x * 4
+            for c in 0..4u64 { d[k + c] = luts[c * 256 + ((v & m[c]) >> sh[c]).to_u64()] }
+        }
+        return
+    }
+    let k: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    for c in 0..4u64 { k[c] = if m[c] == 0 { 0.0 } else { 255.0 / (m[c] >> sh[c]).to_f32() } }
+    for x in 0..n {
+        let v = word(s, x * step, step)
+        for c in 0..4u64 { d[x * 4 + c] = (((v & m[c]) >> sh[c]).to_f32() * k[c] + 0.5).to_u8() }
+        if m[3] == 0 { d[x * 4 + 3] = 255 }
+    }
+}
+
+@overflow(wrap)
+fn index(s: [u8], mut d: [u8], r: Rows, pal: [u32]) {
+    let bits = r.bits.to_u64()
+    let n = least(d.len() / 4, s.len() * 8 / bits)
+    let top: u32 = (1u32 << r.bits) - 1
+    let per = 8 / bits
+    let low = r.op is .IndexLow
+    for x in 0..n {
+        let b = s[x / per].to_u32()
+        let at = (x % per * bits).to_u32()
+        let i = (b >> (if low { at } else { 8 - r.bits - at })) & top
+        let v = if i < pal.len() { pal[i.to_u64()] } else { 0xFF00_0000u32 }
+        let k = x * 4
+        d[k] = v.to_u8()
+        d[k + 1] = (v >> 8).to_u8()
+        d[k + 2] = (v >> 16).to_u8()
+        d[k + 3] = (v >> 24).to_u8()
+    }
+}
+
+pub fn Num.size(k: Num) -> u64 { match k { .U8 | .S8 => 1, .U16 | .S16 | .F16 => 2, .U32 | .S32 | .F32 => 4, _ => 8 } }
+
+@inline @overflow(wrap)
+fn v16(s: [u8], i: u64, big: bool) -> u16 {
+    let v = s[i].to_u16() | (s[i + 1].to_u16() << 8)
+    if big { v.swap_bytes() } else { v }
+}
+@inline @overflow(wrap)
+fn v32(s: [u8], i: u64, big: bool) -> u32 {
+    let v = word(s, i, 4)
+    if big { v.swap_bytes() } else { v }
+}
+@inline @overflow(wrap)
+fn v64(s: [u8], i: u64, big: bool) -> u64 {
+    if big { std.bytes.load_u64_be(s, i) } else { std.bytes.load_u64_le(s, i) }
+}
+/// Samples to floats. Stops where the row ends.
+@overflow(wrap)
+fn load(s: [u8], off: u64, step: u64, kind: Num, big: bool, mut line: [f32]) {
+    let size = kind.size()
+    if s.len() < off + size { return }
+    let n = least(line.len(), (s.len() - off - size) / step + 1)
+    match kind {
+        .U8 => { for x in 0..n { line[x] = s[off + x * step].to_f32() } }
+        .S8 => { for x in 0..n { line[x] = s[off + x * step].to_i8().to_f32() } }
+        .U16 => { for x in 0..n { line[x] = v16(s, off + x * step, big).to_f32() } }
+        .S16 => { for x in 0..n { line[x] = v16(s, off + x * step, big).to_i16().to_f32() } }
+        .U32 => { for x in 0..n { line[x] = v32(s, off + x * step, big).to_f32() } }
+        .S32 => { for x in 0..n { line[x] = v32(s, off + x * step, big).to_i32().to_f32() } }
+        .F16 => { for x in 0..n { line[x] = std.f16.from_bits(v16(s, off + x * step, big)).to_f32() } }
+        .F32 => { for x in 0..n { line[x] = std.f32.from_bits(v32(s, off + x * step, big)) } }
+        .F64 => { for x in 0..n { line[x] = std.f64.from_bits(v64(s, off + x * step, big)).to_f32() } }
+        .S64 => { for x in 0..n { line[x] = v64(s, off + x * step, big).to_i64().to_f32() } }
+    }
+}
+fn samples(s: [u8], mut d: [u8], r: Rows, mut line: [f32]) {
+    // Output positions of R, G, B, A.
+    let place: [u64; 4] = if r.out == 4 { [2, 1, 0, 3] } else { [0, 1, 2, 3] }
+    let step = r.step.to_u64()
+    for c in 0..4u64 {
+        if r.a[c] == KEEP { continue }
+        let at = place[c]
+        let k = r.k[c]
+        let b = r.b[c]
+        if r.a[c] == ABSENT {
+            for x in 0..line.len() { line[x] = b }
+            store(line, mut d, r.out, at, 1.0, 0.0)
+        } else {
+            for x in 0..line.len() { line[x] = 0.0 }
+            load(s, r.a[c].to_u64(), step, r.kind, r.big != 0, mut line)
+            store(line, mut d, r.out, at, k, b)
+        }
+    }
+}
+@overflow(wrap)
+fn store(line: [f32], mut d: [u8], out: u32, c: u64, k: f32, b: f32) {
+    if out == 4 {
+        for x in 0..line.len() { d[x * 4 + c] = (line[x] * k + b + 0.5).to_u8() }
+    } else if out == 8 {
+        for x in 0..line.len() {
+            let v = (line[x] * k + b + 0.5).to_u16()
+            d[x * 8 + c * 2] = v.to_u8()
+            d[x * 8 + c * 2 + 1] = (v >> 8).to_u8()
+        }
+    } else {
+        for x in 0..line.len() {
+            let v = (line[x] * k + b).to_bits()
+            let i = x * 16 + c * 4
+            d[i] = v.to_u8()
+            d[i + 1] = (v >> 8).to_u8()
+            d[i + 2] = (v >> 16).to_u8()
+            d[i + 3] = (v >> 24).to_u8()
+        }
+    }
+}
+
+/// BT.601 limited range, as Direct3D converts these formats.
+@overflow(wrap)
+fn pairs(s: [u8], mut d: [u8], r: Rows) {
+    let n = least(d.len() / 4, s.len() / 4 * 2)
+    let yuv = r.op is .Yuv422
+    for x in 0..n {
+        let i = x / 2 * 4
+        let y = s[i + r.a[(x & 1) * 2].to_u64()].to_i32()
+        let u = s[i + r.a[1].to_u64()].to_i32()
+        let v = s[i + r.a[3].to_u64()].to_i32()
+        let k = x * 4
+        if yuv {
+            let c = 298 * (y - 16) + 128
+            d[k] = clamp8((c + 516 * (u - 128)) >> 8)
+            d[k + 1] = clamp8((c - 100 * (u - 128) - 208 * (v - 128)) >> 8)
+            d[k + 2] = clamp8((c + 409 * (v - 128)) >> 8)
+        } else {
+            d[k] = v.to_u8()
+            d[k + 1] = y.to_u8()
+            d[k + 2] = u.to_u8()
+        }
+        d[k + 3] = 255
+    }
+}
+@inline pub fn clamp8(v: i32) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
+
+@overflow(wrap)
+fn packed_floats(s: [u8], mut d: [u8], shared: bool) {
+    for x in 0..least(d.len() / 16, s.len() / 4) {
+        let v = word(s, x * 4, 4)
+        let c: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+        if shared {
+            let scale = std.f32.from_bits(((v >> 27) + 127 - 24) << 23)
+            for i in 0..3u32 { c[i.to_u64()] = ((v >> (i * 9)) & 511).to_f32() * scale }
+        } else {
+            // The same exponent range as a half float with fewer mantissa bits.
+            c[0] = std.f16.from_bits(((v & 0x7FF) << 4).to_u16()).to_f32()
+            c[1] = std.f16.from_bits((((v >> 11) & 0x7FF) << 4).to_u16()).to_f32()
+            c[2] = std.f16.from_bits(((v >> 22) << 5).to_u16()).to_f32()
+        }
+        for i in 0..4u64 {
+            let b = c[i].to_bits()
+            for q in 0..4u64 { d[x * 16 + i * 4 + q] = (b >> (q * 8).to_u32()).to_u8() }
+        }
+    }
+}
+
+/// Rows of interleaved samples: `n` channels, grey spread over R, G and B, alpha last when `n` is even.
+/// `max` is the stored value of white.
+pub fn plain(w: u32, h: u32, n: u32, kind: Num, big: bool, max: f32, out: u32) -> Rows {
+    let s = kind.size().to_u32()
+    let full: f32 = if out == 4 { 255.0 } else if out == 8 { 65535.0 } else { 1.0 }
+    let k = full / max
+    let alpha = if n == 2 { s } else if n >= 4 { 3 * s } else { ABSENT }
+    let colour: [u32; 4] = if n < 3 { [0, 0, 0, alpha] } else { [0, s, 2 * s, alpha] }
+    Rows {
+        op: .Samples, w, h, st: w.to_u64() * (n * s).to_u64(), step: n * s, kind, big: if big { 1 } else { 0 }, out,
+        a: colour, k: [k, k, k, k], b: [0.0, 0.0, 0.0, if alpha == ABSENT { full } else { 0.0 }]
+    }
+}
+
+/// One stored plane of big endian samples into channel `slot` (R, G, B, A); the other channels stay as they are.
+pub fn Picture.lay(p: Picture, slot: u64, part: [u8], kind: Num, max: f32, flip: u32, want: Want) needs { kova.sys.Raw, Px, std.tasks.Tasks } {
+    let out: u32 = match p.raw { .Rgba16 => 8, .LinearF32 => 16, _ => 4 }
+    let r = plain(p.w, p.h, 1, kind, true, max, out)
+    r.a = [KEEP, KEEP, KEEP, KEEP]
+    r.a[slot] = 0
+    r.k[slot] = r.k[0]
+    r.b = [0.0, 0.0, 0.0, 0.0]
+    r.flip = flip
+    p.fill(part, [], r, want)
+}

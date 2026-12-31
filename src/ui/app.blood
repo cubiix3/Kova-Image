@@ -1,0 +1,950 @@
+namespace kova.ui
+
+pub layer Ui = { kova.sys.Raw, D3d, Sym, Acc, kova.image.Kern, kova.shell.Ops, kova.shell.Registry }
+
+/// What a click on a hit area does.
+@derive(Copy, Eq)
+pub enum Act {
+    Nothing
+    Run(Cmd)
+    Title(u32)
+    Item(u32, u32)
+    Film(u32)
+    Crumb(u32)
+    Tab(u32)
+    Fold(u32)
+    Row(u32)
+    Put(u32, i32)
+    Slide(u32)
+    Choose(u32)
+    Group(u32)
+    Key(u32)
+    Button(u32)
+    Zoom(u32)
+    Favorite(u32)
+    Speed(u32)
+    Field, Picture, Seek, Volume, Minimize, Maximize, Close, SideClose, ZoomMenu, SpeedMenu, Edge, Panel, HistMode, SwatchCopy
+}
+/// `kind`: 0 plain, 1 text field, 2 horizontal edge
+@derive(Copy) pub struct Hit { b: Box4, act: Act, tip: u32, focus: bool }
+
+@derive(Eq)
+pub struct Key { path: str, page: u32 = 0, mip: u32 = 0, face: u32 = 0, develop: u32 = 0 }
+fn Key.dup(k: Key) -> Key { Key { path: k.path.clone(), page: k.page, mip: k.mip, face: k.face, develop: k.develop } }
+
+/// A decoded picture (or the reason why there is none), backed by a section a worker filled.
+pub struct Shot {
+    id: u64, key: Key
+    section: u64 = 0, base: u64 = 0, bytes: u64 = 0
+    w: u32 = 0, h: u32 = 0, src_w: u32 = 0, src_h: u32 = 0
+    opaque: bool = true, reduced: bool = false
+    pages: u32 = 1, frames: u32 = 1, depth: u32 = 8
+    read_ms: f64 = 0.0, decode_ms: f64 = 0.0
+    decoder: str = "", format: str = "", variant: str = "", space: str = "", page_word: str = "Seite"
+    texture: Option<kova.codec.Texture> = .None
+    facts: Vec<(str, str)> = []
+    notes: Vec<str> = []
+    /// 1 video, 2 audio
+    media: u32 = 0
+    fault: Option<(u32, str)> = .None
+    hist: Vec<u32> = []
+    used: u64 = 0
+}
+fn Shot.drop(mut s: Shot) needs { kova.sys.Raw } {
+    if s.base != 0 { let _ = kova.sys.Win.unmap_view(s.base) }
+    if s.section != 0 { let _ = kova.sys.Win.close(s.section) }
+    s.base = 0
+    s.section = 0
+}
+
+/// A drawn picture: which shot, and the part of it that is on the graphics card.
+pub struct Pane {
+    shot: u64 = 0
+    bmp: u64 = 0
+    of: u64 = 0
+    level: u32 = 0
+    mode: u32 = 0
+    x: u32 = 0, y: u32 = 0, w: u32 = 0, h: u32 = 0
+    lw: u32 = 0, lh: u32 = 0
+}
+
+pub struct Slot { w: kova.ipc.Worker, kind: u32 = 0, key: Key, index: u32 = 0 }
+
+pub struct Listing { section: u64 = 0, base: u64 = 0, count: u32 = 0, code: u32 = 0 }
+
+pub struct Thumb { state: u32 = 0, w: u32 = 0, h: u32 = 0, px: Vec<u8> = [], bmp: u64 = 0, used: u64 = 0, media: u32 = 0 }
+
+pub struct Player {
+    w: kova.ipc.Worker
+    stamp: u32 = 0
+    on: bool = false
+    /// 1 video, 2 audio, 3 animation
+    kind: u32 = 0
+    vw: u32 = 0, vh: u32 = 0
+    duration: f64 = 0.0, pos: f64 = 0.0, fps: f64 = 0.0, rate: f64 = 1.0
+    paused: bool = false, ended: bool = false, looping: bool = false
+    title: str = "", artist: str = "", album: str = ""
+    facts: Vec<(str, str)> = []
+    pool: u64 = 0, base: u64 = 0, pw: u32 = 0, ph: u32 = 0, count: u32 = 0
+    bmp: u64 = 0
+    frame: bool = false
+    /// Slot of the frame on screen. It stays reserved so that a new graphics device can show it again.
+    held: i32 = -1
+    index: u32 = 0
+    seeking: bool = false
+}
+
+pub struct Item { label: str, act: Act = .Nothing, keys: str = "", check: bool = false, on: bool = true, sep: bool = false, sub: Vec<Item> = [] }
+pub struct Popup { items: Vec<Item>, b: Box4, title: i32 = -1, hot: i32 = -1, open: i32 = -1, sub: Box4 = Box4 { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, sub_hot: i32 = -1 }
+
+@derive(Copy, Eq) pub enum Dlg { Closed, Settings, Rename, Delete, Error, Message }
+
+/// Work that must run while the app state is not borrowed, because Windows calls back into the window.
+@derive(Eq)
+pub enum Outer {
+    Run(Cmd)
+    OpenPath(str)
+    Copy(str)
+    Minimize, Maximize, Close, Refresh, Release, Title
+    Popup(i32, i32)
+    DoDelete, DoRename, Paste
+}
+
+@derive(Copy) pub struct Layout {
+    title: Box4, tools: Box4, image: Box4, side: Box4, film: Box4, status: Box4, media: Box4
+}
+
+pub struct App {
+    hwnd: u64 = 0
+    g: Gfx
+    set: Settings
+    keys: Map<u32, Cmd>
+    exe: str = "", data: str = ""
+    dirty: bool = true
+    /// Scratch texts for tooltips and copy rows, rebuilt every frame.
+    tips: Vec<str> = []
+    rows: Vec<str> = []
+    labels: Vec<str> = []
+    hits: Vec<Hit> = []
+    // transitions
+    light: bool = false, borderless: bool = false
+    motion: bool = false, moving: bool = false, step: f32 = 0.0, painted_at: u64 = 0
+    glows: Vec<(Act, f32)> = [], side_t: f32 = 0.0, film_t: f32 = 0.0
+    l: Layout
+    /// Folder and collected frame times of a measuring run.
+    measure: str = "", times: Vec<(u64, u64)> = []
+    /// `fixed_dpi` replaces the scale of the screen in tests.
+    dpi: f32 = 1.0, fixed_dpi: u32 = 0
+    w: f32 = 0.0, h: f32 = 0.0
+    mx: f32 = -1.0, my: f32 = -1.0
+    hot: Act = .Nothing, down: Act = .Nothing, focus: Act = .Nothing, kbd: bool = false
+    tip_on: bool = false
+    drag_x: f32 = 0.0, drag_y: f32 = 0.0, moved: bool = false
+    active: bool = true
+    popup: Option<Popup> = .None
+    dlg: Dlg = .Closed
+    group: u32 = 0, scroll: f32 = 0.0, scroll_max: f32 = 0.0, capture_key: i32 = -1
+    message: str = "", message_more: str = ""
+    field: Field
+    outer: Vec<Outer> = []
+    toast: str = "", toast_until: u64 = 0
+    // panels
+    chrome: bool = true, side: bool = false, tab: u32 = 0, film: bool = false, minimal: bool = false, view_mode: u32 = 0
+    folds: Vec<bool> = [true, true, true, false, true, true, true, true]
+    side_scroll: f32 = 0.0, side_max: f32 = 0.0
+    fullscreen: bool = false, before: kova.sys.WindowPlacement, on_top: bool = false, overlay: bool = false, cursor_off: bool = false
+    slideshow: bool = false
+    hist_log: bool = false, hist_bmp: u64 = 0, hist_of: u64 = 0, hist_key: u32 = 0
+    // folder
+    folder: str = "", list: Listing, index: i64 = -1, scan_stamp: u32 = 0, watch: u64 = 0, forward: bool = true
+    favorites: Vec<str> = []
+    recycled: Vec<(str, str)> = []
+    // pictures
+    screen: str = ""
+    want: Key, want_at: u64 = 0, shown_ms: f64 = 0.0, waiting: bool = false, need_present: bool = false
+    shots: Vec<Shot> = [], next_id: u64 = 1, clock: u64 = 1, stamp: u32 = 1
+    main: Pane, pin: Pane, compare: bool = false
+    slots: Vec<Slot> = []
+    thumbs: Map<u32, Thumb> = Map.new()
+    film_at: f32 = -1.0
+    player: Player
+    // view
+    fit: u32 = 0, zoom: f32 = 1.0, px: f32 = 0.0, py: f32 = 0.0, turn: u32 = 0, fh: bool = false, fv: bool = false
+    /// 0 RGBA, 1 RGB, 2 R, 3 G, 4 B, 5 A, 6 normals
+    channel: u32 = 0
+    pick: Option<(u32, u32)> = .None
+    budget: u64 = 0
+    hw_wanted: bool = false
+    lost: u32 = 0
+    wheel: i32 = 0
+    exit: bool = false
+    /// Object for screen readers, and the focused child they last heard about.
+    acc: u64 = 0, told: u32 = 0
+}
+
+pub fn App.u(a: App, v: f32) -> f32 { (v * a.g.k).round() }
+pub fn App.touch(mut a: App) { a.dirty = true }
+
+pub fn App.shot_at(a: App, id: u64) -> u64 {
+    for i in 0..a.shots.len() { if a.shots[i].id == id { return i } }
+    0xFFFF_FFFF
+}
+/// Position of the picture on screen in `shots`, or a value past the end.
+pub fn App.cur(a: App) -> u64 { a.shot_at(a.main.shot) }
+
+pub fn App.say(mut a: App, s: str) needs { kova.sys.Win } {
+    a.toast = s.clone()
+    a.toast_until = kova.sys.Win.tick() + 2500
+    let _ = kova.sys.Win.set_timer(a.hwnd, TIMER_TOAST, 2550, 0)
+    a.dirty = true
+}
+
+pub fn Listing.name(l: Listing, i: u32) -> str needs { kova.sys.Raw } {
+    if i >= l.count { return "" }
+    let at = l.base + i.to_u64() * 24
+    std.utf16.utf16_to_utf8_lossy(kova.sys.units_at(l.base + kova.sys.rd32(at, 0).to_u64(), kova.sys.rd32(at, 4).to_u64()))
+}
+pub fn Listing.size(l: Listing, i: u32) -> u64 needs { std.Unsafe } { if i < l.count { kova.sys.rd64(l.base, i.to_u64() * 24 + 8) } else { 0u64 } }
+pub fn Listing.time(l: Listing, i: u32) -> u64 needs { std.Unsafe } { if i < l.count { kova.sys.rd64(l.base, i.to_u64() * 24 + 16) } else { 0u64 } }
+pub fn Listing.find(l: Listing, name: str) -> i64 needs { kova.sys.Raw } {
+    let want = kova.sys.wide(name)
+    let n = (want.len() - 1).to_u32()
+    for i in 0..l.count {
+        let at = l.base + i.to_u64() * 24
+        if kova.sys.rd32(at, 4) != n { continue }
+        let p = l.base + kova.sys.rd32(at, 0).to_u64()
+        let same = true
+        for j in 0..n.to_u64() {
+            if lower(kova.sys.rd16(p, j * 2)) != lower(want[j]) {
+                same = false
+                break
+            }
+        }
+        if same { return i.to_i64() }
+    }
+    -1
+}
+fn lower(c: u16) -> u16 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+fn Listing.drop(mut l: Listing) needs { kova.sys.Raw } {
+    if l.base != 0 { let _ = kova.sys.Win.unmap_view(l.base) }
+    if l.section != 0 { let _ = kova.sys.Win.close(l.section) }
+    l = Listing {}
+}
+
+pub fn folder_of(path: str) -> str {
+    let at = path.rfind("\\") ?? 0
+    if at == 2 { return path[0..3].clone() }
+    path[0..at].clone()
+}
+pub fn name_of(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let at = b.len()
+    while at > 0 && b[at - 1] != '\\' { at -= 1 }
+    path[at..].clone()
+}
+pub fn join(folder: str, name: str) -> str { if folder.ends_with("\\") { "$folder$name" } else { "$folder\\$name" } }
+pub fn full_path(p: str) -> str needs { kova.sys.Raw } {
+    let buf = kova.sys.units(32768)
+    let n = kova.sys.Win.full_path(kova.sys.wide(p), 32768, mut buf, 0)
+    if n == 0 { p.clone() } else { kova.sys.from_wide(buf) }
+}
+pub fn App.path_at(a: App, i: i64) -> str needs { kova.sys.Raw } { join(a.folder, a.list.name(i.to_u32())) }
+
+/// Opens a file or a folder the user named.
+pub fn App.open(mut a: App, raw: str) needs { Ui } {
+    let path = full_path(raw)
+    if path.len() == 0 { return }
+    let attr = kova.sys.Win.file_attributes(kova.sys.long_path(path))
+    if attr != 0xFFFF_FFFF && attr & 0x10 != 0 {
+        a.folder = path
+        a.want = Key { path: "" }
+        a.scan()
+        return
+    }
+    let folder = folder_of(path)
+    let same = folder == a.folder && a.list.base != 0
+    a.folder = folder
+    a.show(path)
+    if same { a.index = a.list.find(name_of(a.want.path)) }
+    if a.index < 0 || !same {
+        a.index = -1
+        a.scan()
+    }
+}
+/// Lists the current folder in the worker for small jobs.
+pub fn App.scan(mut a: App) needs { Ui } {
+    a.stamp += 1
+    a.scan_stamp = a.stamp
+    let o = kova.ipc.Out {}
+    o.u(kova.ipc.SCAN)
+    o.u(a.stamp)
+    o.s(a.folder)
+    let order = a.set.get("sort").to_u32() + if a.set.on("sort_descending") { 16u32 } else { 0u32 } + if a.set.on("natural_sort") { 0u32 } else { 32u32 }
+    o.u(order)
+    let i = a.small_slot()
+    a.slots[i].kind = kova.ipc.SCAN
+    let stamp = a.stamp
+    if !a.slots[i].w.send(o.b, stamp) { a.restart(i) }
+    if a.watch != 0 { let _ = kova.sys.Win.watch_close(a.watch) }
+    a.watch = kova.sys.Win.watch_first(kova.sys.long_path(a.folder), 0, 0x19)
+    if a.watch == 0xFFFF_FFFF_FFFF_FFFF { a.watch = 0 }
+}
+/// Slot 0 lists folders and makes thumbnails, the others decode pictures.
+fn App.small_slot(mut a: App) -> u64 needs { Ui } {
+    a.ensure(0)
+    if a.slots[0].kind != 0 && kova.sys.rd32(a.slots[0].w.base, 16) != 0 { a.restart(0) }
+    0
+}
+fn App.ensure(mut a: App, i: u64) needs { Ui } {
+    while a.slots.len() <= i { a.slots.push(Slot { w: kova.ipc.Worker {}, key: Key { path: "" } }) }
+    if !a.slots[i].w.alive() {
+        a.slots[i].w.stop()
+        a.slots[i].kind = 0
+        let _ = a.slots[i].w.start(kova.sys.wide(a.exe), a.budget * 2 + 0x4000_0000, true)
+    }
+}
+fn App.restart(mut a: App, i: u64) needs { Ui } {
+    a.slots[i].w.stop()
+    a.slots[i].kind = 0
+    a.ensure(i)
+}
+
+/// Makes `path` the current file. The previous picture stays until the new one is ready.
+pub fn App.show(mut a: App, path: str) needs { Ui } {
+    a.want = Key { path: path.clone(), develop: if a.set.word("raw") == "develop" { 1 } else { 0 } }
+    a.want_at = kova.sys.now_us()
+    a.waiting = true
+    a.stop_player()
+    if a.slideshow { let _ = kova.sys.Win.set_timer(a.hwnd, TIMER_SLIDE, a.set.number("slideshow_seconds") * 1000, 0) }
+    a.load()
+}
+pub fn App.go(mut a: App, to: i64) needs { Ui } {
+    let n = a.list.count.to_i64()
+    if n == 0 { return }
+    let i = to
+    if i < 0 || i >= n {
+        if !a.set.on("wrap") && !a.slideshow { return }
+        i = if i < 0 { n - 1 } else { 0i64 }
+    }
+    if i == a.index { return }
+    a.forward = i > a.index
+    a.index = i
+    a.film_at = -1.0
+    let p = a.path_at(i)
+    a.show(p)
+}
+
+fn App.find_shot(a: App, k: Key) -> u64 {
+    for i in 0..a.shots.len() { if a.shots[i].key == k { return i } }
+    0xFFFF_FFFF
+}
+/// Shows the wanted picture from the cache or asks a worker for it.
+pub fn App.load(mut a: App) needs { Ui } {
+    let i = a.find_shot(a.want)
+    if i < a.shots.len() && !a.shots[i].reduced {
+        a.present(i)
+        a.prefetch()
+        return
+    }
+    for s in a.slots { if s.kind == kova.ipc.VIEW && s.key == a.want { return } }
+    let max = a.set.number("workers").to_u64() + 1
+    let pick: u64 = 0
+    for j in 1..a.slots.len() { if a.slots[j].kind == 0 && pick == 0 { pick = j } }
+    if pick == 0 && a.slots.len() < max { pick = if a.slots.len() < 1 { 1 } else { a.slots.len() } }
+    if pick == 0 {
+        pick = 1
+        for j in 1..a.slots.len() { if a.slots[j].w.since < a.slots[pick].w.since { pick = j } }
+        // The old decode gets a moment to notice that nobody waits for it.
+        let _ = kova.sys.Win.set_timer(a.hwnd, TIMER_STALE, 120, 0)
+        if kova.sys.rd32(a.slots[pick].w.base, 16) != 0 { a.restart(pick) }
+    }
+    let k = a.want.dup()
+    a.ask(pick, k, true)
+}
+fn App.ask(mut a: App, i: u64, move k: Key, quick: bool) needs { Ui } {
+    a.ensure(i)
+    a.stamp += 1
+    let o = kova.ipc.Out {}
+    o.u(kova.ipc.VIEW)
+    o.u(a.stamp)
+    o.s(k.path)
+    let side = if a.w > a.h { a.w.to_u32() } else { a.h.to_u32() }
+    o.u(if quick { if side < 640 { 1600u32 } else { side } } else { 0u32 })
+    o.u(k.page)
+    o.u(k.mip)
+    o.u(k.face)
+    o.u(k.develop)
+    o.q(a.budget)
+    o.u(a.set.get("icc").to_u32())
+    o.s(a.screen)
+    let stamp = a.stamp
+    if a.slots[i].w.send(o.b, stamp) {
+        a.slots[i].kind = kova.ipc.VIEW
+        a.slots[i].key = move k
+    }
+}
+/// Decodes the neighbours once the current picture is on screen.
+pub fn App.prefetch(mut a: App) needs { Ui } {
+    let reach = a.set.number("prefetch").to_i64()
+    let limit = a.set.number("cache_mb").to_u64() * 1_048_576
+    for d in 1..reach + 1 {
+        for side in 0..2i64 {
+            let step = if (side == 0) == a.forward { d } else { - d }
+            let i = a.index + step
+            if i < 0 || i >= a.list.count.to_i64() || a.index < 0 { continue }
+            // A file that would push the visible picture's neighbours out again is not worth it.
+            if a.list.size(i.to_u32()) * 6 > limit { continue }
+            let p = a.path_at(i)
+            if is_media_name(p) { continue }
+            let k = Key { path: p, develop: a.want.develop }
+            if a.find_shot(k) < a.shots.len() { continue }
+            let busy = false
+            for s in a.slots { if s.kind == kova.ipc.VIEW && s.key == k { busy = true } }
+            if busy { continue }
+            let max = a.set.number("workers").to_u64() + 1
+            let free: u64 = 0
+            for j in 1..a.slots.len() { if a.slots[j].kind == 0 && free == 0 { free = j } }
+            if free == 0 && a.slots.len() < max { free = a.slots.len() }
+            if free == 0 { return }
+            a.ask(free, move k, false)
+        }
+    }
+}
+pub fn is_media_name(p: str) -> bool {
+    let at = p.rfind(".") ?? 0
+    let tail = p[at..].clone()
+    let e = std.text.ascii_lower_str(tail)
+    " .mp4 .m4v .mov .mkv .webm .avi .mpg .mpeg .ts .wmv .mp3 .m4a .m4b .aac .wav .flac .wma .ogg .oga .opus ".contains(" $e ")
+}
+
+/// Puts shot `i` on screen.
+fn App.present(mut a: App, i: u64) needs { Ui } {
+    a.clock += 1
+    a.shots[i].used = a.clock
+    let before = a.main.shot
+    let fresh = a.shots[i].id != before
+    let refined = false
+    let old = a.shot_at(before)
+    if old < a.shots.len() && a.shots[old].key.path == a.shots[i].key.path {
+        refined = a.shots[old].src_w == a.shots[i].src_w && a.shots[old].src_h == a.shots[i].src_h
+    }
+    a.main.shot = a.shots[i].id
+    if fresh && !refined { a.reset_view(i) }
+    a.pick = .None
+    a.waiting = false
+    a.need_present = true
+    a.dirty = true
+    let s = a.shots[i].media
+    if s != 0 { a.start_player(s) } else if a.shots[i].frames > 1 && !a.shots[i].reduced { a.start_player(3) }
+    if a.shots[i].texture is .Some(_) { if a.set.on("texture_actual") && fresh && !refined { a.fit = 3 } }
+}
+fn App.reset_view(mut a: App, i: u64) {
+    if !a.set.on("keep_zoom") {
+        a.fit = a.set.get("fit").to_u32()
+        a.px = 0.0
+        a.py = 0.0
+    }
+    a.turn = 0
+    a.fh = false
+    a.fv = false
+    if a.shots[i].texture is .None { if a.channel == 6 { a.channel = 0 } }
+    a.side_scroll = 0.0
+}
+
+/// Handles every reply that waits. Called when a worker signals.
+pub fn App.replies(mut a: App) needs { Ui } {
+    for i in 0..a.slots.len() {
+        while a.slots[i].w.base != 0 {
+            let m = kova.ipc.take(a.slots[i].w.base, a.slots[i].w.ev_ack)
+            if m is .Some(b) {
+                let r = kova.ipc.In { b: b.clone() }
+                a.reply(i, mut r)
+            } else { break }
+        }
+        if a.slots[i].kind != 0 && !a.slots[i].w.alive() { a.crashed(i) }
+    }
+    a.player_replies()
+    a.next_thumb()
+}
+fn App.reply(mut a: App, i: u64, mut r: kova.ipc.In) needs { Ui } {
+    let kind = r.u()
+    let stamp = r.u()
+    let live = stamp == a.slots[i].w.stamp
+    if kind == kova.ipc.FOLDER {
+        let h = a.slots[i].w.adopt(r.q())
+        let n = r.u()
+        let code = r.u()
+        if live { a.slots[i].kind = 0 }
+        if stamp != a.scan_stamp {
+            let _ = kova.sys.Win.close(h)
+            return
+        }
+        a.listed(h, n, code)
+        return
+    }
+    if kind == kova.ipc.PICTURE {
+        let h = a.slots[i].w.adopt(r.q())
+        if a.slots[i].kind == kova.ipc.THUMB {
+            a.thumb_done(i, h, mut r, live)
+            return
+        }
+        if !live || h == 0 {
+            if h != 0 { let _ = kova.sys.Win.close(h) }
+            return
+        }
+        let s = Shot { id: a.next_id, key: a.slots[i].key.dup(), section: h }
+        a.next_id += 1
+        s.bytes = r.q()
+        s.w = r.u()
+        s.h = r.u()
+        s.src_w = r.u()
+        s.src_h = r.u()
+        s.opaque = r.u() != 0
+        s.reduced = r.u() != 0
+        s.pages = r.u()
+        s.frames = r.u()
+        s.depth = r.u()
+        let _ = r.u()
+        s.read_ms = r.f()
+        s.decode_ms = r.f()
+        s.decoder = r.s()
+        s.format = r.s()
+        s.variant = r.s()
+        s.space = r.s()
+        s.page_word = r.s()
+        if r.u() != 0 {
+            let t = kova.codec.Texture { layout: r.s(), dxgi: r.u(), mips: r.u(), faces: r.u(), layers: r.u(), depth: r.u(), alpha: r.s(), bytes: r.q() }
+            s.texture = .Some(move t)
+        }
+        for _ in 0..r.u() {
+            let k = r.s()
+            s.facts.push((k, r.s()))
+        }
+        for _ in 0..r.u() { s.notes.push(r.s()) }
+        // The section came from a process that parsed foreign data: trust its size, not its claims.
+        s.base = kova.sys.Win.map_view(h, 4, 0, 0, 0)
+        if s.base == 0 || s.w == 0 || s.h == 0 || kova.codec.pyramid_bytes(s.w, s.h) > section_size(s.base) {
+            s.drop()
+            s.fault = .Some((4, "Der Decoder hat unbrauchbare Pixeldaten geliefert"))
+        }
+        if !s.reduced { a.slots[i].kind = 0 }
+        a.arrived(move s)
+        return
+    }
+    if !live { return }
+    if a.slots[i].kind == kova.ipc.THUMB {
+        a.thumb_failed(i, kind, mut r)
+        return
+    }
+    let s = Shot { id: a.next_id, key: a.slots[i].key.dup() }
+    a.next_id += 1
+    a.slots[i].kind = 0
+    if kind == kova.ipc.MEDIA {
+        s.media = r.u()
+        s.format = if s.media == 1 { "Video" } else { "Audio" }
+    } else {
+        let f = r.u()
+        let what = r.s()
+        s.fault = .Some((f, what))
+        s.format = r.s()
+        s.decoder = r.s()
+        for _ in 0..r.u() { s.notes.push(r.s()) }
+    }
+    a.arrived(move s)
+}
+fn section_size(base: u64) -> u64 needs { kova.sys.Raw } {
+    let m = kova.sys.zeros(48)
+    if kova.sys.Win.query_memory(base, mut m, 48) == 0 { return 0 }
+    kova.codec.le64(m, 24)
+}
+fn App.arrived(mut a: App, move s: Shot) needs { Ui } {
+    let current = s.key == a.want
+    let old = a.find_shot(s.key)
+    if old < a.shots.len() {
+        let gone = a.shots[old].id
+        let same = a.shots[old].src_w == s.src_w && a.shots[old].src_h == s.src_h
+        s.used = a.shots[old].used
+        a.forget_shot(old)
+        if a.main.shot == gone && !current { a.main.shot = 0 }
+        if current && a.main.shot == gone && same { a.main.shot = s.id }
+    }
+    let final = !s.reduced
+    a.shots.push(move s)
+    if current { a.present(a.shots.len() - 1) }
+    a.trim()
+    if final && !a.waiting { a.prefetch() }
+}
+fn App.forget_shot(mut a: App, i: u64) needs { Ui } {
+    a.shots[i].drop()
+    let _ = a.shots.swap_remove(i) catch { _ => return }
+}
+/// Drops the pictures that were not used for the longest time.
+pub fn App.trim(mut a: App) needs { Ui } {
+    let limit = a.set.number("cache_mb").to_u64() * 1_048_576
+    loop {
+        let total: u64 = 0
+        let worst: u64 = 0xFFFF_FFFF
+        for i in 0..a.shots.len() {
+            total += a.shots[i].bytes
+            let id = a.shots[i].id
+            if id == a.main.shot || (a.compare && id == a.pin.shot) || a.shots[i].key == a.want { continue }
+            if worst >= a.shots.len() || a.shots[i].used < a.shots[worst].used { worst = i }
+        }
+        if worst >= a.shots.len() || (total <= limit && a.shots.len() < 64) { return }
+        a.forget_shot(worst)
+    }
+}
+fn App.crashed(mut a: App, i: u64) needs { Ui } {
+    let kind = a.slots[i].kind
+    let k = a.slots[i].key.dup()
+    let index = a.slots[i].index
+    a.restart(i)
+    if kind == kova.ipc.VIEW {
+        let s = Shot { id: a.next_id, key: move k, fault: .Some((4, "Der Decoder-Prozess ist an dieser Datei gescheitert und wurde neu gestartet")) }
+        a.next_id += 1
+        a.arrived(move s)
+    } else if kind == kova.ipc.THUMB {
+        let _ = a.thumbs.put(index, Thumb { state: 3 })
+    } else if kind == kova.ipc.SCAN { a.scan() }
+}
+/// A decode nobody waits for any more must not hold up the next one.
+pub fn App.stale(mut a: App) needs { Ui } {
+    let _ = kova.sys.Win.kill_timer(a.hwnd, TIMER_STALE)
+    if !a.waiting { return }
+    for i in 1..a.slots.len() {
+        if a.slots[i].kind == kova.ipc.VIEW && a.slots[i].key == a.want && kova.sys.rd32(a.slots[i].w.base, 16) != 0 {
+            a.restart(i)
+            let k = a.want.dup()
+            a.ask(i, move k, true)
+        }
+    }
+}
+
+fn App.listed(mut a: App, h: u64, n: u32, code: u32) needs { Ui } {
+    let keep = a.want.path.clone()
+    let at = a.index
+    a.list.drop()
+    a.list = Listing { section: h, base: kova.sys.Win.map_view(h, 4, 0, 0, 0), count: n, code }
+    if a.list.base == 0 { a.list.count = 0 }
+    a.drop_thumbs()
+    a.film_at = -1.0
+    a.dirty = true
+    if keep.len() == 0 {
+        a.index = -1
+        if a.list.count > 0 {
+            a.go(0)
+            a.index = 0
+        } else {
+            a.main.shot = 0
+            a.say(if code != 0 { "Der Ordner lässt sich nicht lesen" } else { "Der Ordner enthält keine unterstützten Dateien" })
+        }
+        return
+    }
+    a.index = a.list.find(name_of(keep))
+    if a.index < 0 && kova.sys.Win.file_attributes(kova.sys.long_path(keep)) == 0xFFFF_FFFF {
+        if a.list.count == 0 {
+            a.stop_player()
+            a.want = Key { path: "" }
+            a.waiting = false
+            a.main.shot = 0
+            a.outer.push(.Title)
+            return
+        }
+        // The file is gone: show the one that took its place.
+        let to = if at < 0 { 0i64 } else if at >= a.list.count.to_i64() { a.list.count.to_i64() - 1 } else { at }
+        a.index = -1
+        a.go(to)
+        return
+    }
+    if !a.waiting { a.prefetch() }
+}
+/// Windows reported a change in the folder.
+pub fn App.folder_changed(mut a: App) needs { Ui } {
+    if a.watch != 0 { let _ = kova.sys.Win.watch_next(a.watch) }
+    let _ = kova.sys.Win.set_timer(a.hwnd, TIMER_FOLDER, 400, 0)
+}
+
+// Filmstrip pictures
+
+fn App.drop_thumbs(mut a: App) needs { Ui } {
+    for t in a.thumbs.values_view() {
+        let b = t.bmp
+        kova.sys.release(mut b)
+    }
+    a.thumbs.clear()
+}
+/// Loads the missing thumbnail that is closest to the middle of the visible part.
+pub fn App.next_thumb(mut a: App) needs { Ui } {
+    if !a.film || a.l.film.w <= 0.0 || a.list.count == 0 || a.scan_busy() { return }
+    if a.slots.len() == 0 || a.slots[0].kind != 0 { return }
+    let pitch = a.u(FILM_PITCH)
+    let first = ((a.film_at - a.l.film.w) / pitch).to_i64()
+    let last = ((a.film_at + 2.0 * a.l.film.w) / pitch).to_i64()
+    let mid = ((a.film_at + a.l.film.w / 2.0) / pitch).to_i64()
+    let best: i64 = -1
+    let near: i64 = 1 << 40
+    for i in first..last + 1 {
+        if i < 0 || i >= a.list.count.to_i64() || a.thumbs.contains(i.to_u32()) { continue }
+        let d = if i > mid { i - mid } else { mid - i }
+        if d < near {
+            near = d
+            best = i
+        }
+    }
+    if best < 0 { return }
+    let i = best.to_u32()
+    a.ensure(0)
+    a.stamp += 1
+    let o = kova.ipc.Out {}
+    o.u(kova.ipc.THUMB)
+    o.u(a.stamp)
+    o.s(a.path_at(best))
+    o.u(a.u(110.0).to_u32())
+    for _ in 0..4 { o.u(0) }
+    o.q(a.budget)
+    o.u(a.set.get("icc").to_u32())
+    o.s("")
+    let stamp = a.stamp
+    if a.slots[0].w.send(o.b, stamp) {
+        a.slots[0].kind = kova.ipc.THUMB
+        a.slots[0].index = i
+    }
+    let max = a.set.number("thumb_count").to_u64()
+    while a.thumbs.len() >= max {
+        let oldest: u32 = 0
+        let used: u64 = 0xFFFF_FFFF_FFFF
+        for k in a.thumbs.keys() {
+            let t = a.thumbs.get_view(k)
+            if t is .Some(v) { if v.used < used {
+                used = v.used
+                oldest = k
+            } }
+        }
+        if a.thumbs.remove(oldest) is .Some(t) {
+            let b = t.bmp
+            kova.sys.release(mut b)
+        } else { break }
+    }
+}
+fn App.scan_busy(a: App) -> bool { a.slots.len() > 0 && a.slots[0].kind == kova.ipc.SCAN }
+fn App.thumb_done(mut a: App, i: u64, h: u64, mut r: kova.ipc.In, live: bool) needs { Ui } {
+    let _ = r.q()
+    let w = r.u()
+    let hh = r.u()
+    let _ = r.u()
+    let _ = r.u()
+    let opaque = r.u() != 0
+    if live { a.slots[i].kind = 0 }
+    let base = kova.sys.Win.map_view(h, 4, 0, 0, 0)
+    if live && base != 0 && w > 0 && hh > 0 && kova.codec.pyramid_bytes(w, hh) <= section_size(base) {
+        let t = Thumb { state: 1, used: a.clock }
+        // Levels are halved, so the first one that is small enough is at most twice as large as the frame.
+        let at = base
+        let side = a.u(220.0).to_u32()
+        while (w > side || hh > side) && (w > 256 || hh > 256) {
+            at += w.to_u64() * hh.to_u64() * 4
+            w = (w + 1) / 2
+            hh = (hh + 1) / 2
+        }
+        t.w = w
+        t.h = hh
+        let n = w.to_u64() * hh.to_u64()
+        t.px = kova.sys.zeros(n * 4)
+        if opaque { let _ = kova.sys.Win.read8(mut t.px, at, n * 4) } else { kova.image.Kern.show(at, n, kova.sys.Win.addr8(t.px, 0, 0), n, 0) }
+        let _ = a.thumbs.put(a.slots[i].index, move t)
+        a.dirty = true
+    } else if live { let _ = a.thumbs.put(a.slots[i].index, Thumb { state: 3 }) }
+    if base != 0 { let _ = kova.sys.Win.unmap_view(base) }
+    let _ = kova.sys.Win.close(h)
+}
+fn App.thumb_failed(mut a: App, i: u64, kind: u32, mut r: kova.ipc.In) {
+    a.slots[i].kind = 0
+    let t = Thumb { state: 3 }
+    if kind == kova.ipc.MEDIA {
+        t.state = 2
+        t.media = r.u()
+    }
+    let _ = a.thumbs.put(a.slots[i].index, move t)
+    a.dirty = true
+}
+
+// Animations, video and audio
+
+pub fn App.stop_player(mut a: App) needs { Ui } {
+    if !a.player.on { return }
+    a.player.on = false
+    a.tell(kova.ipc.STOP, .None, .None)
+    a.close_pool()
+    a.player.frame = false
+    a.player.title = ""
+    a.player.facts = []
+}
+fn App.close_pool(mut a: App) needs { Ui } {
+    if a.player.base != 0 { let _ = kova.sys.Win.unmap_view(a.player.base) }
+    if a.player.pool != 0 { let _ = kova.sys.Win.close(a.player.pool) }
+    a.player.base = 0
+    a.player.pool = 0
+    if a.player.held >= 0 && a.player.w.base != 0 { kova.ipc.slot_free(a.player.w.base, a.player.w.ev_ack, a.player.held.to_u64()) }
+    a.player.held = -1
+    kova.sys.release(mut a.player.bmp)
+}
+pub fn App.tell(mut a: App, kind: u32, f: Option<f64>, u: Option<u32>) needs { Ui } {
+    if a.player.w.base == 0 { return }
+    let o = kova.ipc.Out {}
+    o.u(kind)
+    o.u(a.player.stamp)
+    if f is .Some(v) { o.f(v) }
+    if u is .Some(v) { o.u(v) }
+    // The player takes commands at once; a full mailbox only happens while it starts.
+    for _ in 0..50 {
+        if kova.ipc.post(a.player.w.base, a.player.w.ev_req, o.b) || !a.player.w.alive() { return }
+        kova.sys.Win.sleep(1)
+    }
+}
+fn App.start_player(mut a: App, kind: u32) needs { Ui } {
+    if a.player.on { return }
+    if !a.player.w.alive() {
+        a.player.w.stop()
+        // Audio output and the graphics driver do not work at low integrity.
+        if !a.player.w.start(kova.sys.wide(a.exe), 0x1_0000_0000, false) { return }
+    }
+    a.stamp += 1
+    let w = a.player.w
+    a.player = Player { w, stamp: a.stamp, on: true, kind, looping: a.set.on(if kind == 3 { "looping" } else { "video_loop" }) }
+    let auto = a.set.on(match kind { 1 => "video_autoplay", 2 => "audio_autoplay", _ => "autoplay" })
+    a.player.paused = !auto
+    let o = kova.ipc.Out {}
+    o.u(kova.ipc.PLAY)
+    o.u(a.stamp)
+    o.s(a.want.path)
+    o.f(a.set.get("volume").to_f64() / 100.0)
+    o.u(a.set.get("muted").to_u32())
+    o.u(if a.player.looping { 1 } else { 0 })
+    o.u(if auto { 1 } else { 0 })
+    o.f(0.0)
+    o.f(1.0)
+    o.u(if a.w > 1920.0 { a.w.to_u32() } else { 1920u32 })
+    o.u(if a.h > 1080.0 { a.h.to_u32() } else { 1080u32 })
+    o.u(a.set.get("video_hardware").to_u32())
+    let stamp = a.stamp
+    for _ in 0..200 {
+        if a.player.w.send(o.b, stamp) || !a.player.w.alive() { return }
+        kova.sys.Win.sleep(1)
+    }
+}
+fn App.player_replies(mut a: App) needs { Ui } {
+    if a.player.w.base == 0 { return }
+    let base = a.player.w.base
+    let ack = a.player.w.ev_ack
+    let last: Option<u32> = .None
+    loop {
+        let m = kova.ipc.take(base, ack)
+        if m is .Some(b) {
+            let r = kova.ipc.In { b: b.clone() }
+            let kind = r.u()
+            let live = r.u() == a.player.stamp && a.player.on
+            if kind == kova.ipc.POOL {
+                let h = a.player.w.adopt(r.q())
+                if !live {
+                    let _ = kova.sys.Win.close(h)
+                    continue
+                }
+                a.close_pool()
+                last = .None
+                a.player.pw = r.u()
+                a.player.ph = r.u()
+                a.player.count = r.u()
+                a.player.pool = h
+                a.player.base = kova.sys.Win.map_view(h, 4, 0, 0, 0)
+                if a.player.base != 0 && section_size(a.player.base) < a.player.pw.to_u64() * a.player.ph.to_u64() * 4 * a.player.count.to_u64() {
+                    let _ = kova.sys.Win.unmap_view(a.player.base)
+                    a.player.base = 0
+                }
+                continue
+            }
+            if kind == kova.ipc.FRAME {
+                let s = r.u()
+                if !live || s >= a.player.count {
+                    kova.ipc.slot_free(base, ack, if s < 8 { s.to_u64() } else { 0u64 })
+                    continue
+                }
+                if last is .Some(p) { kova.ipc.slot_free(base, ack, p.to_u64()) }
+                last = .Some(s)
+                a.player.pos = r.f()
+                a.player.index = r.u()
+                continue
+            }
+            if !live { continue }
+            if kind == kova.ipc.MEDIA {
+                a.player.kind = r.u()
+                a.player.vw = r.u()
+                a.player.vh = r.u()
+                a.player.duration = r.f()
+                a.player.fps = r.f()
+                a.player.title = r.s()
+                a.player.artist = r.s()
+                a.player.album = r.s()
+                for _ in 0..r.u() {
+                    let k = r.s()
+                    a.player.facts.push((k, r.s()))
+                }
+            } else if kind == kova.ipc.STATE {
+                let p = r.f()
+                if !a.player.seeking { a.player.pos = p }
+                a.player.duration = r.f()
+                a.player.paused = r.u() != 0
+                a.player.ended = r.u() != 0
+            } else if kind == kova.ipc.FAILED {
+                let f = r.u()
+                let what = r.s()
+                a.player.on = false
+                let i = a.cur()
+                if i < a.shots.len() && a.shots[i].media != 0 { a.shots[i].fault = .Some((f, what)) } else { a.say(what) }
+            }
+            a.dirty = true
+        } else { break }
+    }
+    if last is .Some(s) {
+        a.take_frame(s)
+        if a.player.held >= 0 { kova.ipc.slot_free(base, ack, a.player.held.to_u64()) }
+        a.player.held = s.to_i32()
+        a.dirty = true
+    }
+    if a.player.on && !a.player.w.alive() {
+        a.player.on = false
+        a.say("Die Wiedergabe wurde unerwartet beendet")
+    }
+}
+/// Copies the newest frame to the graphics card.
+fn App.take_frame(mut a: App, s: u32) needs { Ui } {
+    if a.player.base == 0 || a.g.dc == 0 { return }
+    let w = a.player.pw
+    let h = a.player.ph
+    let at = a.player.base + s.to_u64() * w.to_u64() * h.to_u64() * 4
+    let video = a.player.kind == 1
+    if a.player.bmp == 0 { a.player.bmp = a.g.bitmap(0, 0, w, h, video) }
+    if video { a.g.update(a.player.bmp, at, w * 4, w, h) } else {
+        let n = w.to_u64() * h.to_u64()
+        let t = kova.sys.zeros(n * 4)
+        let p = kova.sys.Win.addr8(t, 0, 0)
+        kova.image.Kern.show(at, n, p, n, if a.channel < 6 { a.channel } else { 0u32 })
+        a.g.update(a.player.bmp, p, w * 4, w, h)
+        kova.sys.hold(t)
+    }
+    a.player.frame = true
+}
+
+pub const TIMER_TOAST: u64 = 1
+pub const TIMER_SLIDE: u64 = 2
+pub const TIMER_STALE: u64 = 3
+pub const TIMER_FOLDER: u64 = 4
+pub const TIMER_TIP: u64 = 5
+pub const TIMER_HIDE: u64 = 6
+pub const TIMER_PUMP: u64 = 7
+pub const TIMER_SAVE: u64 = 8
+pub const FILM_PITCH: f32 = 115.4
+
+pub extern service Sym {
+    @c_symbol("kova_wndproc") fn wndproc() -> std.ffi.CFn<u64>
+    @c_symbol("kova_device_thread") fn device_thread() -> std.ffi.CFn<u64>
+}

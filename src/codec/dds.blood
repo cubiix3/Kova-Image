@@ -1,0 +1,244 @@
+namespace kova.codec
+
+/// The layouts Direct3D 9 numbers or names in the FourCC field.
+fn fourcc_surface(d: [u8], mut p: Picture) -> Option<Surface> {
+    let n = le32(d, 84)
+    let f: u32 = match n {
+        36 => 11
+        110 => 13
+        111 => 54
+        112 => 34
+        113 => 10
+        114 => 41
+        115 => 16
+        116 => 2
+        _ => 0
+    }
+    if f != 0 { return dxgi_surface(f) }
+    let t = std.text.ascii_lower_str(std.text.from_utf8_lossy(clip(d, 84, 4)))
+    if t.eq("dxt2") || t.eq("dxt4") { p.premultiplied = true }
+    .Some(match t {
+        "dxt1" => blocks("BC1_UNORM (DXT1)", .Bc1)
+        "dxt2" => blocks("BC2_UNORM (DXT2)", .Bc2)
+        "dxt3" => blocks("BC2_UNORM (DXT3)", .Bc2)
+        "dxt4" => blocks("BC3_UNORM (DXT4)", .Bc3)
+        "dxt5" | "rxgb" => blocks("BC3_UNORM (DXT5)", .Bc3)
+        "ati1" | "bc4u" | "bc4 " => blocks("BC4_UNORM", .Bc4)
+        "bc4s" => blocks("BC4_SNORM", .Bc4s)
+        "ati2" | "bc5u" | "a2xy" | "bc5 " => blocks("BC5_UNORM", .Bc5)
+        "bc5s" => blocks("BC5_SNORM", .Bc5s)
+        "bc6h" => blocks("BC6H_UF16", .Bc6u)
+        "bc7l" | "bc7 " => blocks("BC7_UNORM", .Bc7)
+        "etc1" | "etc " => blocks("ETC1_RGB8", .Etc1)
+        "etc2" => blocks("ETC2_RGB8", .Etc2)
+        "yuy2" => return dxgi_surface(107)
+        "uyvy" => Surface { name: "UYVY", bits: 16, rows: Rows { op: .Yuv422, a: [1, 0, 3, 2], ..no_rows() } }
+        "rgbg" => return dxgi_surface(68)
+        "grgb" => return dxgi_surface(69)
+        _ => return .None
+    })
+}
+/// Layouts described by a bit count and masks.
+fn mask_surface(d: [u8]) -> Option<Surface> {
+    let flags = le32(d, 80)
+    let bits = le32(d, 88)
+    if bits == 0 || bits > 32 { return .None }
+    let m: [u32; 4] = [le32(d, 92), le32(d, 96), le32(d, 100), le32(d, 104)]
+    if flags & 0x20 != 0 && bits <= 8 { return .Some(Surface { name: "P$bits", bits, rows: Rows { op: .Index, bits, ..no_rows() }, alpha: true }) }
+    if flags & 0x8_0000 != 0 {
+        return match bits { 16 => .Some(numbers("V8U8", .S8, 2, false)), 32 => if m[0] == 0xFFFF { .Some(numbers("V16U16", .S16, 2, false)) } else { .Some(numbers("Q8W8V8U8", .S8, 4, false)) }, _ => .None }
+    }
+    let grey = flags & 0x2_0000 != 0 || (m[0] != 0 && m[1] == 0 && m[2] == 0)
+    if grey {
+        m[1] = m[0]
+        m[2] = m[0]
+    }
+    if flags & 1 == 0 && flags & 2 == 0 { m[3] = 0 }
+    if m[0] | m[1] | m[2] | m[3] == 0 { return .None }
+    let name = if grey { "L${span(m[0]).1}${if m[3] != 0 { "A${span(m[3]).1}" } else { "" }}" } else { mask_name(m, bits) }
+    .Some(if bits == 24 && m[0] == 0xFF0000 && m[1] == 0xFF00 && m[2] == 0xFF { bytes_of(name, 3, [2, 1, 0, ABSENT]) } else { masks(name, bits, m) })
+}
+/// "B8G8R8X8": channels from the lowest bit upwards.
+fn mask_name(m: [u32; 4], bits: u32) -> str {
+    let s = ""
+    let letters: [str; 4] = ["R", "G", "B", "A"]
+    let used: u32 = 0
+    for b in 0..bits {
+        for c in 0..4u64 {
+            let (lo, n) = span(m[c])
+            if n > 0 && lo == b {
+                s.push("${letters[c]}$n")
+                used += n
+            }
+        }
+    }
+    if used < bits { s.push("X${bits - used}") }
+    s
+}
+
+pub fn dds(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Bc, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "Kova DDS"
+    p.format = "DDS"
+    if d.len() < 128 { fail bad("Der DDS-Kopf ist unvollständig") }
+    let w = le32(d, 16)
+    let h = le32(d, 12)
+    let caps2 = le32(d, 112)
+    let at: u64 = 128
+    let layers: u32 = 1
+    let faces: u32 = 1
+    let deep: u32 = 1
+    let dxgi: u32 = 0
+    let mode: u32 = 0
+    let found: Option<Surface> = .None
+    if le32(d, 80) & 4 != 0 && tag(d, 84, "DX10") {
+        if d.len() < 148 { fail bad("Der DX10-Kopf ist unvollständig") }
+        at = 148
+        dxgi = le32(d, 128)
+        if le32(d, 136) & 4 != 0 { faces = 6 }
+        layers = max32(le32(d, 140), 1)
+        if le32(d, 132) == 4 { deep = max32(le32(d, 24), 1) }
+        mode = le32(d, 144) & 7
+        found = dxgi_surface(dxgi)
+        if found is .None { fail variant("DXGI-Format $dxgi wird nicht unterstützt") }
+    } else {
+        if caps2 & 0x200 != 0 {
+            let n = ((caps2 >> 10) & 63).popcount()
+            faces = if n == 0 { 6 } else { n }
+        }
+        if caps2 & 0x20_0000 != 0 { deep = max32(le32(d, 24), 1) }
+        found = if le32(d, 80) & 4 != 0 || (le32(d, 84) != 0 && le32(d, 88) == 0) { fourcc_surface(d, mut p) } else { mask_surface(d) }
+        if found is .None && le32(d, 84) != 0 { found = fourcc_surface(d, mut p) }
+        if found is .None { fail variant("Das Pixelformat ${pixel_code(d)} wird nicht unterstützt") }
+    }
+    let .Some(s) = found else { fail variant("DDS ohne Pixelformat") }
+    if w == 0 || h == 0 { fail bad("Das Bild hat keine Fläche") }
+    let pal: Vec<u32> = []
+    if s.rows.op is .Index && s.bits > 1 {
+        let n: u64 = 1u64 << s.bits.to_u64()
+        for i in 0..n {
+            let v = le32(d, at + i * 4)
+            pal.push((v & 0xFF00_FF00) | ((v >> 16) & 0xFF) | ((v & 0xFF) << 16))
+        }
+        at += n * 4
+    } else if s.rows.op is .Index { pal = [0xFF00_0000, 0xFFFF_FFFF] }
+    if tag(d, 84, "RXGB") {
+        // Doom 3 normal maps keep red in the alpha channel.
+        p.note("RXGB: Der Rotkanal liegt im Alphakanal der Datei")
+    }
+    let mips = max32(le32(d, 28), 1)
+    texture_chain(d, at, s, w, h, Chain { mips, faces, layers, deep, legacy_pitch: le32(d, 20).to_u64(), has_pitch: le32(d, 8) & 8 != 0 }, pal, want, mut p)?
+    if tag(d, 84, "RXGB") { swap_alpha_red(p) }
+    if p.texture is .Some(_) {
+        let t = p.texture.clone() ?? Texture {}
+        t.dxgi = dxgi
+        t.alpha = match mode { 1 => "gerade", 2 => "vormultipliziert", 3 => "deckend", 4 => "eigene Bedeutung", _ => if p.premultiplied { "vormultipliziert" } else { "nicht angegeben" } }
+        p.texture = .Some(t)
+    }
+    if mode == 2 { p.premultiplied = true }
+    if mode == 3 { p.may_alpha = false }
+}
+fn pixel_code(d: [u8]) -> str {
+    if le32(d, 84) == 0 { return "mit ${le32(d, 88)} Bit" }
+    for i in 84..88u64 { if u8at(d, i) < 32 || u8at(d, i) > 126 { return "Nr. ${le32(d, 84)}" } }
+    std.text.from_utf8_lossy(clip(d, 84, 4))
+}
+fn swap_alpha_red(p: Picture) needs { std.Unsafe } {
+    let n = p.w.to_u64() * p.h.to_u64()
+    for i in 0..n {
+        let v = kova.sys.rd32(p.buf, i * 4)
+        kova.sys.wr32(p.buf, i * 4, 0xFF00_0000 | ((v >> 24) << 16) | (v & 0xFFFF))
+    }
+}
+
+@derive(Copy)
+pub struct Chain {
+    mips: u32
+    faces: u32
+    layers: u32
+    deep: u32
+    legacy_pitch: u64 = 0
+    has_pitch: bool = false
+}
+fn halved(n: u32, m: u32) -> u32 { max32(n >> m, 1) }
+
+/// Finds the wanted part inside DDS order (layer, face, level, slice), fills `texture` and reads it.
+pub fn texture_chain(d: [u8], at: u64, s: Surface, w: u32, h: u32, c: Chain, pal: [u32], want: Want, mut p: Picture) needs { kova.sys.Raw, Bc, Px, std.tasks.Tasks } fails { DecodeError } {
+    let top: u32 = 1
+    while max32(max32(w, h), c.deep).to_u64() >> top != 0 { top += 1 }
+    let mips = min32(c.mips, top)
+    // Header values are untrusted: a level can not be larger than the address space.
+    if s.bytes(w, h) > 0xFFFF_FFFF_FFFF { fail DecodeError { kind: .Limit, what: "Die Textur mit $w x $h Bildpunkten ist zu groß" } }
+    let left = if at < d.len() { d.len() - at } else { 0u64 }
+    if left == 0 { fail bad("Die Datei enthält keine Texturdaten") }
+    let step: u64 = 1
+    let chain = chain_bytes(s, w, h, c.deep, mips, 1)
+    let parts = c.faces.to_u64().saturating_mul(c.layers.to_u64())
+    let plain = s.block is .None
+    let stored = chain.saturating_mul(parts)
+    let first: u64 = 0
+    if plain && stored != left {
+        // Some writers pad rows to 4 bytes, some store the pitch they name.
+        let padded = chain_bytes(s, w, h, c.deep, mips, 4)
+        if padded != chain && padded.saturating_mul(parts) == left { step = 4 }
+        else if c.has_pitch && mips == 1 && parts == 1 && c.legacy_pitch > s.pitch(w) && c.legacy_pitch.saturating_mul(h.to_u64()) <= left { first = c.legacy_pitch }
+    }
+    let one = chain_bytes(s, w, h, c.deep, mips, step)
+    let have = if one == 0 { 0u64 } else { left / one }
+    let level = min32(want.mip, mips - 1)
+    if want.side > 0 && want.mip == 0 {
+        while level + 1 < mips && max32(w, h) >> (level + 1) >= want.side { level += 1 }
+        if level > 0 {
+            p.reduced = true
+            p.src_w = w
+            p.src_h = h
+        }
+    }
+    let layer = if c.deep > 1 { 0u32 } else { min32(want.page, c.layers - 1) }
+    let face = min32(want.face, c.faces - 1)
+    let skip = (layer.to_u64() * c.faces.to_u64() + face.to_u64()).saturating_mul(one)
+    let part = skip / (if one == 0 { 1 } else { one })
+    if part >= have && part > 0 { fail bad("Dieser Teil der Textur fehlt in der Datei") }
+    let from = skip
+    for m in 0..level { from += slice_bytes(s, halved(w, m), halved(h, m), step) * halved(c.deep, m).to_u64() }
+    let lw = halved(w, level)
+    let lh = halved(h, level)
+    let slice = min32(want.page, halved(c.deep, level) - 1)
+    if c.deep > 1 { from += slice_bytes(s, lw, lh, step) * slice.to_u64() }
+    if from >= left {
+        if p.reduced {
+            // The small levels are cut off, so the large one has to do.
+            p.reduced = false
+            let again = Want { path: want.path.clone(), side: 0, page: want.page, face: want.face, budget: want.budget, threads: want.threads }
+            texture_chain(d, at, s, w, h, c, pal, again, mut p)?
+            return
+        }
+        fail bad("Diese Verkleinerungsstufe fehlt in der Datei")
+    }
+    if stored > left && first == 0 { p.note("Die Datei ist kürzer als ihr Kopf angibt: ${left} von $stored Byte sind vorhanden") }
+    p.pages = if c.deep > 1 { c.deep } else { c.layers }
+    p.page_word = if c.deep > 1 { "Schicht" } else { "Ebene" }
+    p.depth = depth_of(s)
+    p.variant = "${s.name}${if c.faces > 1 { ", Würfeltextur" } else if c.deep > 1 { ", Volumentextur" } else { "" }}"
+    p.space = if s.name.contains("SRGB") { "sRGB" } else if s.rows.out == 16 || s.block is .Bc6u | .Bc6s { "linear" } else { "" }
+    p.texture = .Some(Texture { layout: s.name.clone(), mips, faces: c.faces, layers: c.layers, depth: c.deep, bytes: chain.saturating_mul(parts) })
+    let pitch = if first > 0 { first } else { padded_to(s.pitch(lw), step) }
+    s.read(clip(d, at + from, most(slice_bytes(s, lw, lh, step), pitch.saturating_mul(s.lines(lh)))), pitch, lw, lh, pal, want, mut p)?
+}
+fn padded_to(n: u64, step: u64) -> u64 { n.saturating_add(step - 1) / step * step }
+fn slice_bytes(s: Surface, w: u32, h: u32, step: u64) -> u64 { padded_to(s.pitch(w), step).saturating_mul(s.lines(h)) }
+fn chain_bytes(s: Surface, w: u32, h: u32, deep: u32, mips: u32, step: u64) -> u64 {
+    let n: u64 = 0
+    for m in 0..mips { n = n.saturating_add(slice_bytes(s, halved(w, m), halved(h, m), step).saturating_mul(halved(deep, m).to_u64())) }
+    n
+}
+fn depth_of(s: Surface) -> u32 {
+    if s.block is .Bc6u | .Bc6s { return 16 }
+    if !(s.block is .None) { return 8 }
+    if s.rows.op is .Samples { return s.rows.kind.size().to_u32() * 8 }
+    if s.rows.op is .Fields {
+        let n: u32 = 0
+        for c in 0..4u64 { n = max32(n, span(s.rows.a[c]).1) }
+        return n
+    }
+    8
+}

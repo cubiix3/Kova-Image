@@ -1,0 +1,139 @@
+namespace kova.ui
+
+/// The file on screen. Never the one that is still loading.
+fn App.shown_path(a: App) -> str {
+    let i = a.cur()
+    if i < a.shots.len() && a.shots[i].key.path == a.want.path { a.want.path.clone() } else { "" }
+}
+
+/// Everything that calls into the Windows shell. Runs without the app state, because dialogs dispatch messages.
+fn files(raw: u64, hwnd: u64, o: Outer) needs { Ui } {
+    let path = std.hot.try_with_box_mut<App, str>(raw) { mut a => a.shown_path() } ?? ""
+    let text = try file_job(raw, hwnd, path, o)
+    let say = match text {
+        .Ok(s) => s.clone()
+        .Err(e) => e.what.clone()
+    }
+    if say.len() > 0 { let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a => { a.say(say) ; true } } }
+}
+fn file_job(raw: u64, hwnd: u64, path: str, o: Outer) -> str needs { Ui } fails { kova.shell.ShellError } {
+    let free = match o { .Copy(_) | .Paste | .DoRename => true, .Run(c) => !needs_file(c), _ => false }
+    if !free && path.len() == 0 { return "" }
+    match o {
+        .Copy(s) => {
+            kova.shell.copy_text(hwnd, s)?
+            "Kopiert"
+        }
+        .Paste => {
+            let s = kova.shell.paste_text(hwnd)
+            let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a =>
+                a.field.insert(std.utf16.utf8_to_utf16(std.text.replace(std.text.replace(s, "\r", ""), "\n", " ")))
+                a.dirty = true
+                true
+            }
+            ""
+        }
+        .DoDelete => {
+            let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a => { a.stop_player() ; true } }
+            let to = kova.shell.recycle(hwnd, path)?
+            let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a =>
+                a.forget_path(path)
+                if to.len() > 0 { a.recycled.push((to.clone(), path.clone())) }
+                a.scan()
+                true
+            }
+            "${name_of(path)} liegt im Papierkorb"
+        }
+        .DoRename => {
+            let (from, name) = std.hot.try_with_box_mut<App, (str, str)>(raw) { mut a => (a.want.path.clone(), a.field.text()) } ?? ("", "")
+            if from.len() == 0 || name == name_of(from) { return "" }
+            let to = kova.shell.rename(from, name)?
+            let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a =>
+                a.want.path = to.clone()
+                for i in 0..a.shots.len() { if a.shots[i].key.path == from { a.shots[i].key.path = to.clone() } }
+                for i in 0..a.favorites.len() { if a.favorites[i] == from { a.favorites[i] = to.clone() } }
+                a.outer.push(.Title)
+                a.scan()
+                true
+            }
+            ""
+        }
+        .Run(.Open) | .Run(.OpenFolder) => {
+            if kova.shell.open_dialog(hwnd, o == .Run(.OpenFolder))? is .Some(p) { let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a => { a.open(p) ; true } } }
+            ""
+        }
+        .Run(.Undo) => {
+            let last = std.hot.try_with_box_mut<App, Vec<(str, str)>>(raw) { mut a =>
+                let n = a.recycled.len()
+                if n > 0 { [a.recycled.swap_remove(n - 1) catch { _ => return [] }] } else { [] }
+            } ?? []
+            for p in last {
+                kova.shell.restore(p.0, p.1)?
+                let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a => { a.open(p.1) ; a.scan() ; true } }
+                return "${name_of(p.1)} ist wieder da"
+            }
+            ""
+        }
+        .Run(.CopyImage) => {
+            let (w, h, at) = std.hot.try_with_box_mut<App, (u32, u32, u64)>(raw) { mut a => a.pixels() } ?? (0u32, 0u32, 0u64)
+            if at == 0 { return "Das Bild ist noch nicht vollständig geladen" }
+            kova.shell.copy_image(hwnd, w, h, at)?
+            "Bild kopiert"
+        }
+        .Run(.CopyFile) => {
+            kova.shell.copy_file(hwnd, path)?
+            "Datei kopiert"
+        }
+        .Run(.CopyPath) => {
+            kova.shell.copy_text(hwnd, path)?
+            "Pfad kopiert"
+        }
+        .Run(.Reveal) => {
+            kova.shell.reveal(path)?
+            ""
+        }
+        .Run(.OpenWith) => {
+            kova.shell.open_with_dialog(hwnd, path)?
+            ""
+        }
+        .Run(.Wallpaper) => {
+            let known = false
+            for x in ["jpg", "jpeg", "png", "bmp"] { if path.lower().ends_with(".$x") { known = true } }
+            if known { kova.shell.set_wallpaper(path)? } else {
+                let (w, h, at) = std.hot.try_with_box_mut<App, (u32, u32, u64)>(raw) { mut a => a.pixels() } ?? (0u32, 0u32, 0u64)
+                if at == 0 { return "Das Bild ist noch nicht vollständig geladen" }
+                kova.shell.set_wallpaper_pixels(w, h, at)?
+            }
+            "Der Desktophintergrund ist geändert"
+        }
+        .Run(.RegisterFiles) => kova.shell.register(.OpenWith, own(raw))?
+        .Run(.UnregisterFiles) => kova.shell.unregister(.OpenWith)?
+        .Run(.RegisterThumbs) => kova.shell.register(.Thumbnails, own(raw))?
+        .Run(.UnregisterThumbs) => kova.shell.unregister(.Thumbnails)?
+        .Run(.RegisterMenu) => kova.shell.register(.Menu, own(raw))?
+        .Run(.UnregisterMenu) => kova.shell.unregister(.Menu)?
+        .Run(.DefaultApps) => {
+            // Windows only lists programs that are registered with their current formats.
+            let _ = kova.shell.register(.OpenWith, own(raw))?
+            kova.shell.open_default_apps(hwnd)?
+            ""
+        }
+        _ => ""
+    }
+}
+fn needs_file(c: Cmd) -> bool { c is .CopyImage | .CopyFile | .CopyPath | .Reveal | .OpenWith | .Wallpaper }
+fn own(raw: u64) -> str needs { std.Unsafe } { std.hot.try_with_box_mut<App, str>(raw) { mut a => a.exe.clone() } ?? "" }
+
+fn App.forget_path(mut a: App, path: str) needs { Ui } {
+    let i: u64 = 0
+    while i < a.shots.len() { if a.shots[i].key.path == path && a.shots[i].id != a.main.shot && a.shots[i].id != a.pin.shot { a.forget_shot(i) } else { i += 1 } }
+}
+/// Size and address of the pixels on screen: the current video frame or the full picture.
+fn App.pixels(a: App) -> (u32, u32, u64) {
+    if a.player.on && a.player.base != 0 && a.player.held >= 0 {
+        return (a.player.pw, a.player.ph, a.player.base + a.player.held.to_u64() * a.player.pw.to_u64() * a.player.ph.to_u64() * 4)
+    }
+    let i = a.cur()
+    if i >= a.shots.len() || a.shots[i].reduced { return (0, 0, 0) }
+    (a.shots[i].w, a.shots[i].h, a.shots[i].base)
+}

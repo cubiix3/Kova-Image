@@ -1,0 +1,491 @@
+namespace kova.codec
+
+pub shareable extern service Layers {
+    fn tiles(d: u64, dn: u64, j: XcfTiles, from: u32, to: u32) -> u32 = "kv_xcf_tiles"
+    fn blend(d: u64, dn: u64, s: u64, sn: u64, m: u64, mn: u64, b: XcfBlend) = "kv_xcf_blend"
+    fn encode(s: u64, sn: u64, d: u64, dn: u64) = "kv_xcf_encode"
+}
+/// One layer or mask: where its tiles are, how they are packed and which part of the canvas they fill.
+@derive(Copy) @repr(C)
+pub struct XcfTiles {
+    table: u64
+    wide: u32
+    pack: u32
+    w: u32
+    h: u32
+    /// Channels, bytes and type of each sample.
+    chans: u32
+    bpc: u32
+    kind: Num
+    big: u32
+    linear: u32
+    /// Palette of a picture with indexed colours, else 0.
+    pal: u64
+    colours: u32
+    /// Position of the layer relative to the target, and the target.
+    dx: i32
+    dy: i32
+    tw: u32
+    th: u32
+    to: u64
+    mask: u32
+}
+@derive(Copy) @repr(C)
+pub struct XcfBlend { mode: u32, opacity: f32, join: u32, join_linear: u32, mix_linear: u32, clamp: u32 }
+
+@inline fn light(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) } }
+@inline fn shade(v: f32) -> f32 { kova.image.srgb(v) }
+
+@c_fn("kv_xcf_tiles")
+fn xcf_tiles(d: [u8], j: XcfTiles, from: u32, to: u32) -> u32 {
+    provide { std.Unsafe, kova.sys.Win, Deflate } {
+        let across = (j.w + 63) / 64
+        let bpp = (j.chans * j.bpc).to_u64()
+        let failed: u32 = 0
+        for t in from..to {
+            let (tx, ty) = (t % across * 64, t / across * 64)
+            let (cw, ch) = (min32(j.w - tx, 64), min32(j.h - ty, 64))
+            let (x0, y0) = (j.dx + tx.to_i32(), j.dy + ty.to_i32())
+            if x0 >= j.tw.to_i32() || y0 >= j.th.to_i32() || x0 + cw.to_i32() <= 0 || y0 + ch.to_i32() <= 0 { continue }
+            let at = if j.wide != 0 { be64(d, j.table + t.to_u64() * 8) } else { be32(d, j.table + t.to_u64() * 4).to_u64() }
+            let count = (cw * ch).to_u64()
+            let size = count * bpp
+            if at == 0 || at >= d.len() {
+                failed += 1
+                continue
+            }
+            let s = clip(d, at, size * 2 + 1024)
+            let v = match j.pack { 0 => copy_of(clip(s, 0, size)), 1 => xcf_runs(s, count, bpp), _ => inflate(s, .Zlib, size, size) }
+            if v.len() < size {
+                failed += 1
+                continue
+            }
+            for y in 0..ch {
+                let oy = y0 + y.to_i32()
+                if oy < 0 || oy >= j.th.to_i32() { continue }
+                for x in 0..cw {
+                    let ox = x0 + x.to_i32()
+                    if ox < 0 || ox >= j.tw.to_i32() { continue }
+                    let q = (y * cw + x).to_u64() * bpp
+                    let o = oy.to_u64() * j.tw.to_u64() + ox.to_u64()
+                    if j.mask != 0 {
+                        kova.sys.wrf32(j.to, o * 4, sample(v, q, j))
+                        continue
+                    }
+                    let c: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+                    if j.colours > 0 {
+                        let i = min32(v[q].to_u32(), j.colours - 1).to_u64()
+                        for k in 0..3u64 { c[k] = kova.sys.rd8(j.pal, i * 3 + k).to_f32() / 255.0 }
+                        if j.chans == 2 { c[3] = if v[q + 1] > 127 { 1.0 } else { 0.0 } }
+                    } else {
+                        for k in 0..3u64 {
+                            let z = sample(v, q + (if j.chans < 3 { 0 } else { k }) * j.bpc.to_u64(), j)
+                            c[k] = if j.linear != 0 { shade(z) } else { z }
+                        }
+                        if j.chans % 2 == 0 { c[3] = sample(v, q + bpp - j.bpc.to_u64(), j) }
+                    }
+                    for k in 0..4u64 { kova.sys.wrf32(j.to, (o * 4 + k) * 4, c[k]) }
+                }
+            }
+        }
+        failed
+    }
+}
+@inline fn sample(v: [u8], i: u64, j: XcfTiles) -> f32 {
+    let big = j.big != 0
+    match j.kind {
+        .U8 => v[i].to_f32() / 255.0
+        .U16 => u16of(v, i, big).to_f32() / 65535.0
+        .U32 => u32of(v, i, big).to_f32() / 4294967295.0
+        .F16 => std.f16.from_bits(u16of(v, i, big).to_u16()).to_f32()
+        .F32 => f32of(v, i, big)
+        _ => std.f64.from_bits(if big { be64(v, i) } else { le64(v, i) }).to_f32()
+    }
+}
+/// Every byte of the pixel is a plane of its own with runs and literals.
+fn xcf_runs(s: [u8], count: u64, bpp: u64) -> Vec<u8> {
+    let v = kova.sys.zeros(count * bpp)
+    let i: u64 = 0
+    for b in 0..bpp {
+        let x: u64 = 0
+        while x < count {
+            if i >= s.len() { return [] }
+            let c = s[i].to_u64()
+            i += 1
+            let run = c < 128
+            let n = if run { c + 1 } else { 256 - c }
+            if n == 128 {
+                n = be16(s, i).to_u64()
+                i += 2
+            }
+            if n == 0 || n > count - x || i + (if run { 1 } else { n }) > s.len() { return [] }
+            for k in 0..n { v[(x + k) * bpp + b] = s[if run { i } else { i + k }] }
+            i += if run { 1 } else { n }
+            x += n
+        }
+    }
+    v
+}
+
+fn hue_of(v: [f32; 3]) -> (f32, f32, f32) {
+    let hi = v[0].max(v[1]).max(v[2])
+    let lo = v[0].min(v[1]).min(v[2])
+    let z = hi - lo
+    if z <= 0.0 { return (0.0, lo, hi) }
+    let h = if hi == v[0] { (v[1] - v[2]) / z } else if hi == v[1] { 2.0 + (v[2] - v[0]) / z } else { 4.0 + (v[0] - v[1]) / z }
+    (if h < 0.0 { h + 6.0 } else { h }, lo, hi)
+}
+/// The colour with this hue whose smallest and largest channel are `lo` and `hi`.
+fn with_hue(h: f32, lo: f32, hi: f32) -> [f32; 3] {
+    let v: [f32; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3u64 {
+        let k = h - (c * 2).to_f32()
+        let far = if k > 3.0 { 6.0 - k } else if k < - 3.0 { 6.0 + k } else { k.abs() }
+        let f = if far <= 1.0 { 1.0 } else if far >= 2.0 { 0.0 } else { 2.0 - far }
+        v[c] = lo + (hi - lo) * f
+    }
+    v
+}
+/// Three channels of GIMP's layer modes. `a` is the picture below, `b` the layer.
+fn mix(mode: u32, a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    match mode {
+        11 | 37 => {
+            // Hue of the layer, saturation and value from below.
+            let (h, lo, hi) = hue_of(b)
+            let (_, al, ah) = hue_of(a)
+            return if hi > lo { with_hue(h, al, ah) } else { a }
+        }
+        12 | 38 => {
+            let (h, al, ah) = hue_of(a)
+            let (_, lo, hi) = hue_of(b)
+            let sat = if hi > 0.0 { (hi - lo) / hi } else { 0.0 }
+            return if ah > al { with_hue(h, ah * (1.0 - sat), ah) } else { [ah, ah * (1.0 - sat), ah * (1.0 - sat)] }
+        }
+        14 | 40 => {
+            let (h, al, ah) = hue_of(a)
+            let (_, _, hi) = hue_of(b)
+            return if ah > 0.0 { with_hue(h, al * hi / ah, hi) } else { [hi, hi, hi] }
+        }
+        13 | 39 => {
+            // HSL: hue and saturation of the layer, lightness from below.
+            let (h, lo, hi) = hue_of(b)
+            let (_, al, ah) = hue_of(a)
+            let l = (lo + hi) / 2.0
+            let span = 1.0 - (2.0 * l - 1.0).abs()
+            let sat = if span > 1.0e-6 { (hi - lo) / span } else { 0.0 }
+            let t = (al + ah) / 2.0
+            let half = sat * (1.0 - (2.0 * t - 1.0).abs()) / 2.0
+            return with_hue(h, t - half, t + half)
+        }
+        54 | 55 => {
+            let (x, y) = (a[0] * 0.2126 + a[1] * 0.7152 + a[2] * 0.0722, b[0] * 0.2126 + b[1] * 0.7152 + b[2] * 0.0722)
+            return if (x <= y) == (mode == 54) { a } else { b }
+        }
+        56 => {
+            let (x, y) = (a[0] * 0.2126 + a[1] * 0.7152 + a[2] * 0.0722, b[0] * 0.2126 + b[1] * 0.7152 + b[2] * 0.0722)
+            let k = if x > 1.0e-6 { y / x } else { 0.0 }
+            return [a[0] * k, a[1] * k, a[2] * k]
+        }
+        _ => {}
+    }
+    let v: [f32; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3u64 { v[c] = mix_one(mode, a[c], b[c]) }
+    v
+}
+@inline fn quotient(a: f32, b: f32) -> f32 {
+    let q = if b.abs() > 1.0e-6 { a / b } else if a.abs() > 1.0e-6 { 42949672.0 } else { 0.0 }
+    if q > 42949672.0 { 42949672.0 } else if q < - 42949672.0 { - 42949672.0 } else { q }
+}
+fn mix_one(mode: u32, a: f32, b: f32) -> f32 {
+    match mode {
+        3 | 30 => a * b
+        4 | 31 => 1.0 - (1.0 - a) * (1.0 - b)
+        23 => if a < 0.5 { 2.0 * a * b } else { 1.0 - 2.0 * (1.0 - b) * (1.0 - a) }
+        6 | 32 => (a - b).abs()
+        7 | 33 => a + b
+        8 | 34 => a - b
+        9 | 35 => a.min(b)
+        10 | 36 => a.max(b)
+        15 | 41 => quotient(a, b)
+        16 | 42 => quotient(a, 1.0 - b)
+        17 | 43 => 1.0 - quotient(1.0 - a, b)
+        18 | 44 => if b > 0.5 { 1.0 - (1.0 - a) * (1.0 - (b - 0.5) * 2.0) } else { a * b * 2.0 }
+        // The old overlay was soft light by mistake and stays that way.
+        5 | 19 | 45 => (1.0 - a) * (a * b) + a * (1.0 - (1.0 - a) * (1.0 - b))
+        20 | 46 => a - b + 0.5
+        21 | 47 => a + b - 0.5
+        48 => if b <= 0.5 { (1.0 - quotient(1.0 - a, 2.0 * b)).max(0.0) } else { quotient(a, 2.0 * (1.0 - b)).min(1.0) }
+        49 => if b > 0.5 { a.max(2.0 * (b - 0.5)) } else { a.min(2.0 * b) }
+        50 => a + 2.0 * b - 1.0
+        51 => if a + b < 1.0 { 0.0 } else { 1.0 }
+        52 => 0.5 - 2.0 * (a - 0.5) * (b - 0.5)
+        53 => a + b - 1.0
+        _ => b
+    }
+}
+fn known_mode(m: u32) -> bool { !(m == 1 || m == 22 || (m >= 24 && m <= 27) || m == 57 || m > 61) }
+
+/// Puts straight RGBA of a layer onto the same area of the picture. Both hold sRGB encoded values.
+@c_fn("kv_xcf_blend")
+fn xcf_blend(mut d: [f32], s: [f32], m: [f32], j: XcfBlend) {
+    let plain = !(j.mode >= 3 && j.mode <= 57) || j.mode == 28 || j.mode == 29 || !known_mode(j.mode)
+    for i in 0..least(d.len(), s.len()) / 4 {
+        let k = i * 4
+        let la = s[k + 3] * j.opacity * (if m.len() > i { m[i] } else { 1.0 })
+        let ia = d[k + 3]
+        if j.mode == 58 {
+            d[k + 3] = ia * (1.0 - la)
+            continue
+        }
+        if la <= 0.0 && j.join < 3 { continue }
+        let below: [f32; 3] = [d[k], d[k + 1], d[k + 2]]
+        let layer: [f32; 3] = [s[k], s[k + 1], s[k + 2]]
+        let mixed = layer
+        if !plain && ia > 0.0 {
+            if j.mix_linear != 0 {
+                mixed = mix(j.mode, [light(below[0]), light(below[1]), light(below[2])], [light(layer[0]), light(layer[1]), light(layer[2])])
+                for c in 0..3u64 { mixed[c] = shade(mixed[c]) }
+            } else { mixed = mix(j.mode, below, layer) }
+            if j.clamp != 0 { for c in 0..3u64 { mixed[c] = mixed[c].max(0.0).min(1.0) } }
+        }
+        // Behind: the two pictures trade places.
+        let under = j.mode == 2 || j.mode == 29
+        let na = match j.join { 2 => ia, 3 => la, 4 => ia * la, _ => la + (1.0 - la) * ia }
+        d[k + 3] = na
+        if na <= 0.0 { continue }
+        let bend = j.join_linear != 0 && la < 1.0 || j.join_linear != 0 && ia < 1.0
+        for c in 0..3u64 {
+            let (x, y, z) = (below[c], layer[c], mixed[c])
+            if bend {
+                x = light(x)
+                y = light(y)
+                z = light(z)
+            }
+            let v = match j.join {
+                2 => z * la + x * (1.0 - la)
+                3 => if ia <= 0.0 { y } else { ia * (z - y) + y }
+                4 => z
+                _ => if under { (x * ia + y * la * (1.0 - ia)) / na } else if ia <= 0.0 { y } else { la / na * (ia * (z - y) + y - x) + x }
+            }
+            d[k + c] = if bend { shade(v) } else { v }
+        }
+    }
+}
+@c_fn("kv_xcf_encode")
+fn xcf_encode(s: [f32], mut d: [u16]) { for i in 0..least(s.len(), d.len()) { d[i] = (s[i] * 65535.0 + 0.5).to_u16() } }
+
+struct XcfItem {
+    w: u32, h: u32, x: i32, y: i32, chans: u32, data: u64, mask: u64
+    opacity: f32, mode: u32, join: u32, join_space: u32, mix_space: u32, visible: bool, use_mask: bool, group: bool, path: Vec<u32>
+}
+struct Xcf { wide: bool, version: u32, pack: u32, kind: Num, linear: bool, w: u32, h: u32, pal: Vec<u8>, items: Vec<XcfItem>, failed: u32, odd: Vec<u32>, threads: u64 }
+
+fn xcf_pointer(d: [u8], at: u64, wide: bool) -> u64 { if wide { be64(d, at) } else { be32(d, at).to_u64() } }
+
+fn xcf_layer(d: [u8], at: u64, f: Xcf) -> XcfItem {
+    let kind = be32(d, at + 8)
+    let q = XcfItem {
+        w: be32(d, at), h: be32(d, at + 4), x: 0, y: 0, chans: match kind { 0 => 3, 1 => 4, 2 | 4 => 1, _ => 2 }, data: 0, mask: 0
+        opacity: 1.0, mode: 0, join: 0, join_space: 0, mix_space: 0, visible: true, use_mask: true, group: false, path: []
+    }
+    let i = at + 12
+    i += 4 + be32(d, i).to_u64()
+    while i + 8 <= d.len() {
+        let id = be32(d, i)
+        let n = be32(d, i + 4).to_u64()
+        let v = be32(d, i + 8)
+        i += 8
+        match id {
+            0 => break
+            6 => { q.opacity = v.to_f32() / 255.0 }
+            7 => { q.mode = v }
+            8 => { q.visible = v != 0 }
+            11 => { q.use_mask = v != 0 }
+            15 => {
+                q.x = v.to_i32()
+                q.y = be32(d, i + 4).to_i32()
+            }
+            29 => { q.group = true }
+            30 => { for k in 0..least(n / 4, 64) { q.path.push(be32(d, i + k * 4)) } }
+            33 => { q.opacity = f32of(d, i, true) }
+            // Negative numbers mean automatic with this result.
+            35 => { q.join = v.to_i32().unsigned_abs() }
+            36 => { q.join_space = v.to_i32().unsigned_abs() }
+            37 => { q.mix_space = v.to_i32().unsigned_abs() }
+            _ => {}
+        }
+        i += n
+    }
+    q.data = xcf_pointer(d, i, f.wide)
+    q.mask = xcf_pointer(d, i + (if f.wide { 8 } else { 4 }), f.wide)
+    q
+}
+
+pub fn xcf(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Layers, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "Kova XCF"
+    p.format = "XCF"
+    let version: u32 = if tag(d, 9, "file") { 0 } else { std.num.parse_u32(std.text.from_utf8_lossy(clip(d, 10, 3))) ?? 0 }
+    if version > 30 { fail variant("XCF Version $version") }
+    let (w, h) = sized(be32(d, 14).to_u64(), be32(d, 18).to_u64(), want)?
+    let base = be32(d, 22)
+    let code = if version > 3 { be32(d, 26) } else { 150 }
+    // Version 4 numbers the sample types from 0, 5 and 6 leave no room for 32 bit integers of their own.
+    if version == 4 { code = match code { 0 => 150, 1 => 250, 2 => 300, 3 => 500, _ => 600 } } else if version < 7 && code >= 400 { code = code.saturating_add(100) }
+    let f = Xcf {
+        wide: version >= 11, version, pack: 0, linear: code % 100 < 25, w, h, pal: [], items: [], failed: 0, odd: [], threads: want.threads
+        kind: match code / 100 { 1 => .U8, 2 => .U16, 3 => .U32, 5 => .F16, 6 => .F32, 7 => .F64, _ => fail variant("XCF mit Genauigkeit $code") }
+    }
+    if version < 4 { f.linear = false }
+    let i: u64 = if version > 3 { 30 } else { 26 }
+    while i + 8 <= d.len() {
+        let id = be32(d, i)
+        let n = be32(d, i + 4).to_u64()
+        i += 8
+        match id {
+            0 => break
+            1 => {
+                let colours = least(be32(d, i).to_u64(), 256)
+                f.pal = copy_of(clip(d, i + 4, colours * 3))
+                n = 4 + be32(d, i).to_u64() * 3
+            }
+            17 => { f.pack = u8at(d, i) }
+            21 => {
+                let k = i
+                while k + 12 < i + n && k + 12 < d.len() {
+                    let z = be32(d, k).to_u64()
+                    let size = be32(d, k + 8 + z).to_u64()
+                    if tag(d, k + 4, "icc-profile") { p.icc = copy_of(clip(d, k + 12 + z, size)) }
+                    k = k.saturating_add(12 + z + size)
+                }
+            }
+            _ => {}
+        }
+        i += n
+    }
+    if f.pack > 2 { fail variant("XCF mit Kompression ${f.pack}") }
+    let names: [str; 3] = ["RGB", "Graustufen", "Indizierte Farben"]
+    p.depth = f.kind.size().to_u32() * 8
+    let packs: [str; 3] = ["unkomprimiert", "RLE", "zlib"]
+    p.variant = "${if base < 3 { names[base.to_u64()].clone() } else { "Modus $base" }}, ${p.depth} Bit${if code >= 500 { " Gleitkomma" } else { "" }}, ${packs[f.pack.to_u64()]}, Version $version"
+    let step: u64 = if f.wide { 8 } else { 4 }
+    while i + step <= d.len() && f.items.len() < 4096 {
+        let at = xcf_pointer(d, i, f.wide)
+        i += step
+        if at == 0 { break }
+        if at < d.len() { f.items.push(xcf_layer(d, at, f)) }
+    }
+    p.fact("Ebenen", "${f.items.len()}")
+    // Files without groups carry no paths; every layer then stands at the top.
+    for k in 0..f.items.len() { if f.items[k].path.len() == 0 { f.items[k].path = [k.to_u32()] } }
+    let area = w.to_u64() * h.to_u64()
+    let depth: u64 = 2
+    for q in f.items { depth = most(depth, q.path.len() + 2) }
+    if (area * 16).saturating_mul(depth) > want.budget.saturating_mul(4) { fail DecodeError { kind: .Limit, what: "Das Bild mit seinen Ebenen ist zu groß" } }
+    let canvas = Vec.filled<f32>(area * 4, 0.0)
+    xcf_stack(d, mut f, [], mut canvas, want)?
+    p.may_alpha = true
+    let at = p.alloc(w, h, .Rgba16, want)?
+    let from = kova.sys.Win.addr32f(canvas, 0, 0)
+    let (n, rows) = each_band(h.to_u64(), p.stride, want.threads)
+    let (row, tall) = (w.to_u64() * 4, h.to_u64())
+    std.tasks.for_n_unordered(n, want.threads) { b =>
+        let a = least(b * rows, tall)
+        let k = least(rows, tall - a) * row
+        if k > 0 { Layers.encode(from + a * row * 4, k, at + a * row * 2, k) }
+    }
+    kova.sys.hold(canvas)
+    if f.failed > 0 { p.note("${f.failed} Kacheln sind beschädigt oder fehlen") }
+    for m in f.odd { p.note("Ebenenmodus $m wird wie Normal gezeigt") }
+}
+
+/// Draws the layers directly below `parent`, the lowest first.
+fn xcf_stack(d: [u8], mut f: Xcf, parent: [u32], mut canvas: [f32], want: Want) needs { kova.sys.Raw, Layers, std.tasks.Tasks } fails { DecodeError } {
+    let mine: Vec<u64> = []
+    for k in 0..f.items.len() {
+        let q = f.items[k].path
+        let same = q.len() == parent.len() + 1
+        if same { for c in 0..parent.len() { if q[c] != parent[c] { same = false } } }
+        if same && f.items[k].visible { mine.push(k) }
+    }
+    mine.reverse()
+    for k in mine {
+        if want.stale() { fail DecodeError { kind: .Cancelled, what: "Abgebrochen" } }
+        let q = f.items[k].clone()
+        let mask: Vec<f32> = []
+        if q.mask != 0 && q.use_mask { mask = xcf_mask(d, mut f, q) }
+        if q.group {
+            let own: Vec<f32> = []
+            if q.mode == 61 { own = canvas.to_vec() } else { own = Vec.filled<f32>(canvas.len(), 0.0) }
+            xcf_stack(d, mut f, q.path, mut own, want)?
+            if q.mode == 61 { xcf_pass(mut canvas, own, mask, q.opacity) } else { xcf_put(mut canvas, own, mask, q, mut f) }
+            continue
+        }
+        let own = Vec.filled<f32>(canvas.len(), 0.0)
+        xcf_read(d, mut f, q.data, q.w, q.h, q.x, q.y, q.chans, false, mut own)
+        xcf_put(mut canvas, own, mask, q, mut f)
+    }
+}
+/// A group that passes through is already drawn on its background. Mask and opacity fade it back.
+fn xcf_pass(mut d: [f32], s: [f32], m: [f32], opacity: f32) {
+    for i in 0..d.len() / 4 {
+        let k = opacity * (if m.len() > i { m[i] } else { 1.0 })
+        let (x, y) = (d[i * 4 + 3], s[i * 4 + 3])
+        let a = x + (y - x) * k
+        for c in 0..3u64 { if a > 0.0 { d[i * 4 + c] = (d[i * 4 + c] * x * (1.0 - k) + s[i * 4 + c] * y * k) / a } }
+        d[i * 4 + 3] = a
+    }
+}
+fn xcf_mask(d: [u8], mut f: Xcf, q: XcfItem) -> Vec<f32> needs { kova.sys.Raw, Layers, std.tasks.Tasks } {
+    let v = Vec.filled<f32>(f.w.to_u64() * f.h.to_u64(), 0.0)
+    let i = q.mask + 8
+    i += 4 + be32(d, i).to_u64()
+    while i + 8 <= d.len() && be32(d, i) != 0 { i += 8 + be32(d, i + 4).to_u64() }
+    let at = xcf_pointer(d, i + 8, f.wide)
+    xcf_read(d, mut f, at, q.w, q.h, q.x, q.y, 1, true, mut v)
+    v
+}
+/// Reads the pixels behind one hierarchy into `to`, which has the size of the canvas.
+fn xcf_read(d: [u8], mut f: Xcf, at: u64, w: u32, h: u32, x: i32, y: i32, chans: u32, mask: bool, mut to: [f32]) needs { kova.sys.Raw, Layers, std.tasks.Tasks } {
+    if at == 0 || w == 0 || h == 0 || w > 0xFF_FFFF || h > 0xFF_FFFF { return }
+    let level = xcf_pointer(d, at + 12, f.wide)
+    let total = ((w + 63) / 64).to_u64() * ((h + 63) / 64).to_u64()
+    let j = XcfTiles {
+        table: level + 8, wide: if f.wide { 1 } else { 0 }, pack: f.pack, w, h, chans, bpc: f.kind.size().to_u32(), kind: f.kind, big: if f.version >= 12 { 1 } else { 0 }
+        linear: if f.linear { 1 } else { 0 }, pal: addr(f.pal), colours: if mask { 0 } else { (f.pal.len() / 3).to_u32() }, dx: x, dy: y, tw: f.w, th: f.h, to: kova.sys.Win.addr32f(to, 0, 0), mask: if mask { 1 } else { 0 }
+    }
+    // A damaged size must not cost more tiles than the file has pointers for.
+    if level >= d.len() || total > (d.len() - level) / 4 {
+        f.failed += 1
+        return
+    }
+    let bad_ones: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let (n, step) = each_band(total, 16384, f.threads)
+    let (da, dn) = (addr(d), d.len())
+    std.tasks.for_n_unordered(n, f.threads) { b =>
+        let a = least(b * step, total)
+        let _ = bad_ones.fetch_add(Layers.tiles(da, dn, j, a.to_u32(), least(a + step, total).to_u32()).to_u64(), .Relaxed)
+    }
+    f.failed += bad_ones.load(.Relaxed).to_u32()
+}
+fn xcf_put(mut canvas: [f32], own: [f32], mask: [f32], q: XcfItem, mut f: Xcf) needs { kova.sys.Raw, Layers, std.tasks.Tasks } {
+    if !known_mode(q.mode) {
+        let seen = false
+        for m in f.odd { if m == q.mode { seen = true } }
+        if !seen { f.odd.push(q.mode) }
+    }
+    let old = q.mode <= 22
+    let normal = q.mode <= 2 || q.mode == 28 || q.mode == 29 || q.mode >= 57 || !known_mode(q.mode)
+    let join = if q.join > 0 && !old { q.join } else if normal { 1 } else { 2 }
+    let mix_linear = if old { false } else if q.mix_space > 0 { q.mix_space == 1 } else { match q.mode { 30 | 33 | 34 | 41 | 54 | 55 | 56 => true, _ => false } }
+    let j = XcfBlend {
+        mode: q.mode, opacity: q.opacity, join, join_linear: if !old && (q.join_space == 0 || q.join_space == 1) { 1 } else { 0 }, mix_linear: if mix_linear { 1 } else { 0 }, clamp: if old { 1 } else { 0 }
+    }
+    let (rows, row) = (f.h.to_u64(), f.w.to_u64())
+    let (n, step) = each_band(rows, row * 16, f.threads)
+    let (da, sa, ma, masked) = (kova.sys.Win.addr32f(canvas, 0, 0), kova.sys.Win.addr32f(own, 0, 0), kova.sys.Win.addr32f(mask, 0, 0), mask.len() > 0)
+    std.tasks.for_n_unordered(n, f.threads) { b =>
+        let a = least(b * step, rows) * row
+        let k = least((b + 1) * step, rows) * row - a
+        if k > 0 { Layers.blend(da + a * 16, k * 4, sa + a * 16, k * 4, ma + a * 4, if masked { k } else { 0 }, j) }
+    }
+}

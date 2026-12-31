@@ -1,0 +1,67 @@
+namespace kova.codec
+
+// Codec libraries read through callbacks. Their user pointer leads to three numbers: address of the
+// file, its length and the current position.
+struct Memory { cells: Vec<u64> }
+
+fn memory(d: [u8]) -> Memory needs { kova.sys.Win } { Memory { cells: [addr(d), d.len(), 0] } }
+fn Memory.at(m: Memory) -> u64 needs { kova.sys.Win } { kova.sys.Win.addr64(m.cells, 0, 0) }
+
+/// Copies up to `n` bytes from the position. Returns how many there were.
+fn take(m: u64, to: u64, n: u64) -> u64 needs { std.Unsafe, kova.sys.Win } {
+    let len = kova.sys.rd64(m, 8)
+    let pos = kova.sys.rd64(m, 16)
+    if pos >= len { return 0 }
+    let k = least(n, len - pos)
+    let _ = kova.sys.Win.memcpy(to, kova.sys.rd64(m, 0) + pos, k)
+    kova.sys.wr64(m, 16, pos + k)
+    k
+}
+/// Moves the position like fseek. A target outside the file leaves it alone and answers false.
+fn move_to(m: u64, off: i64, how: u32) -> bool needs { std.Unsafe } {
+    let len = kova.sys.rd64(m, 8)
+    let from: i64 = if how == 1 { kova.sys.rd64(m, 16).to_i64() } else if how == 2 { len.to_i64() } else { 0 }
+    let to = from.wrapping_add(off)
+    if to < 0 || to.to_u64() > len { return false }
+    kova.sys.wr64(m, 16, to.to_u64())
+    true
+}
+fn position(m: u64) -> u64 needs { std.Unsafe } { kova.sys.rd64(m, 16) }
+fn length(m: u64) -> u64 needs { std.Unsafe } { kova.sys.rd64(m, 8) }
+
+// OpenJPEG
+@c_fn("kc_opj_read") fn opj_read(to: u64, n: u64, m: u64) -> i64 {
+    provide { std.Unsafe, kova.sys.Win } {
+        let k = take(m, to, n)
+        if k == 0 { - 1 } else { k.to_i64() }
+    }
+}
+@c_fn("kc_opj_skip") fn opj_skip(n: i64, m: u64) -> i64 { provide { std.Unsafe } { if move_to(m, n, 1) { n } else { - 1 } } }
+@c_fn("kc_opj_seek") fn opj_seek(n: i64, m: u64) -> i32 { provide { std.Unsafe } { if move_to(m, n, 0) { 1 } else { 0 } } }
+// libtiff
+@c_fn("kc_tif_read") fn tif_read(m: u64, to: u64, n: i64) -> i64 { provide { std.Unsafe, kova.sys.Win } { if n <= 0 { 0 } else { take(m, to, n.to_u64()).to_i64() } } }
+@c_fn("kc_tif_write") fn tif_write(_m: u64, _from: u64, _n: i64) -> i64 { 0 }
+@c_fn("kc_tif_seek") fn tif_seek(m: u64, off: i64, how: i32) -> u64 { provide { std.Unsafe } { if move_to(m, off, how.to_u32()) { position(m) } else { std.u64.MAX } } }
+@c_fn("kc_tif_close") fn tif_close(_m: u64) -> i32 { 0 }
+@c_fn("kc_tif_size") fn tif_size(m: u64) -> u64 { provide { std.Unsafe } { length(m) } }
+@c_fn("kc_tif_map") fn tif_map(m: u64, base: u64, size: u64) -> i32 {
+    provide { std.Unsafe } {
+        kova.sys.wr64(base, 0, kova.sys.rd64(m, 0))
+        kova.sys.wr64(size, 0, kova.sys.rd64(m, 8))
+    }
+    1
+}
+@c_fn("kc_tif_unmap") fn tif_unmap(_m: u64, _base: u64, _n: u64) {}
+
+extern service Hooks {
+    @c_symbol("kc_opj_read") fn opj_read() -> std.ffi.CFn<u64>
+    @c_symbol("kc_opj_skip") fn opj_skip() -> std.ffi.CFn<u64>
+    @c_symbol("kc_opj_seek") fn opj_seek() -> std.ffi.CFn<u64>
+    @c_symbol("kc_tif_read") fn tif_read() -> std.ffi.CFn<u64>
+    @c_symbol("kc_tif_write") fn tif_write() -> std.ffi.CFn<u64>
+    @c_symbol("kc_tif_seek") fn tif_seek() -> std.ffi.CFn<u64>
+    @c_symbol("kc_tif_close") fn tif_close() -> std.ffi.CFn<u64>
+    @c_symbol("kc_tif_size") fn tif_size() -> std.ffi.CFn<u64>
+    @c_symbol("kc_tif_map") fn tif_map() -> std.ffi.CFn<u64>
+    @c_symbol("kc_tif_unmap") fn tif_unmap() -> std.ffi.CFn<u64>
+}

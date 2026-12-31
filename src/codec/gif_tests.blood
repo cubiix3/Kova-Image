@@ -1,0 +1,30 @@
+namespace kova.codec
+
+/// Two frames of 2 x 1: the first paints red and green, the second only the right pixel blue
+/// and asks for the canvas to be put back.
+fn two() -> Vec<u8> { copy_of(b"GIF89a\x02\0\x01\0\x81\0\0\xFF\0\0\0\xFF\0\0\0\xFF\0\0\0!\xFF\x0BNETSCAPE2.0\x03\x01\x02\0\0!\xF9\x04\0\x05\0\0\0,\0\0\0\0\x02\0\x01\0\0\x02\x02\x44\x0A\0!\xF9\x04\x0C\0\0\0\0,\x01\0\0\0\x01\0\x01\0\0\x02\x02\x54\x01\0;") }
+
+test "gif frames are composed on one canvas" {
+    let d = two()
+    let g = Gif.open(d, 1000)?
+    assert g.frames == 2 && g.looped && g.loops == 2
+    assert g.next(d) is .Some(5)
+    assert g.canvas == [0u8, 0, 255, 255, 0, 255, 0, 255]
+    assert g.next(d) is .Some(0)
+    assert g.canvas == [0u8, 0, 255, 255, 255, 0, 0, 255]
+    assert g.next(d) is .None
+    g.rewind()
+    assert g.next(d) is .Some(5)
+    assert g.canvas == [0u8, 0, 255, 255, 0, 255, 0, 255]
+}
+test "damaged gifs never trap" {
+    let d = two()
+    for i in 0..d.len() {
+        for v in [0u8, 1, 0x2C, 0x7F, 0x80, 0xFF] {
+            let c = d.clone()
+            c[i] = v
+            let g = Gif.open(c, 100_000_000) catch { _ => { continue } }
+            while g.next(c) is .Some(_) {}
+        }
+    }
+}

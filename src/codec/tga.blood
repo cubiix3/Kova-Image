@@ -1,0 +1,114 @@
+namespace kova.codec
+
+pub fn tga(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Px, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "Kova TGA"
+    p.format = "TGA"
+    if d.len() < 18 { fail bad("Der TGA-Kopf ist unvollständig") }
+    let kind = d[2] & 7
+    let packed = d[2] & 8 != 0
+    let bits = d[16].to_u32()
+    let w = le16(d, 12)
+    let h = le16(d, 14)
+    let attr = d[17] & 15
+    let step = ((bits + 7) / 8).to_u64()
+    let at = 18 + d[0].to_u64()
+    let entry = d[7].to_u32()
+    let first = le16(d, 3)
+    let count = le16(d, 5).to_u64()
+    if d[2] > 11 || kind == 0 || kind > 3 { fail variant("TGA-Typ ${d[2]} wird nicht unterstützt") }
+    let map = if d[1] == 1 { clip(d, at, count * ((entry + 7) / 8).to_u64()) } else { [] }
+    if d[1] == 1 { at += count * ((entry + 7) / 8).to_u64() }
+    let pal: Vec<u32> = []
+    if kind == 1 {
+        if d[1] != 1 || (bits != 8 && bits != 16) { fail bad("TGA mit Palettennummern, aber ohne gültige Palette") }
+        for _ in 0..first { pal.push(0xFF00_0000) }
+        for i in 0..count { pal.push(tga_entry(map, i, entry)) }
+    }
+    let shape = if kind == 3 { "Graustufen" } else if kind == 1 { "Palette" } else { "RGB" }
+    p.variant = "$bits Bit $shape${if packed { ", RLE" } else { "" }}"
+    p.space = shape
+    let n = w.to_u64() * h.to_u64()
+    let body = clip(d, at, d.len())
+    let flat: Vec<u8> = []
+    if packed {
+        if n * step > want.budget { fail DecodeError { kind: .Limit, what: "Das Bild ist zu groß" } }
+        flat = tga_unpack(body, n * step, step)
+    }
+    let src = if packed { flat.view_of() } else { body }
+    if src.len() < n * step { p.note("Die Datei ist unvollständig, der fehlende Teil bleibt leer") }
+    let r = Rows { op: .Bytes, w, h, st: w.to_u64() * step, flip: (if d[17] & 0x20 == 0 { 1u32 } else { 0 }) | (if d[17] & 0x10 != 0 { 2u32 } else { 0 }), step: step.to_u32() }
+    if bits == 32 && kind == 2 {
+        let clear = no_alpha(src)
+        if clear && attr == 0 {
+            p.note("Der Alphakanal ist überall 0 und als unbenutzt gekennzeichnet, das Bild wird deckend gezeigt")
+            r.a = [2, 1, 0, ABSENT]
+        } else {
+            p.may_alpha = true
+            r.a = [2, 1, 0, 3]
+        }
+        // The extension area can state that the colours are already multiplied.
+        let foot = if d.len() >= 26 { d.len() - 26 } else { 0u64 }
+        if tag(d, foot + 8, "TRUEVISION-XFILE") {
+            let ext = le32(d, foot).to_u64()
+            if ext != 0 && le16(d, ext) >= 495 && u8at(d, ext + 494) == 4 { p.premultiplied = true }
+        }
+    } else if kind == 1 {
+        for i in pal { if i >> 24 != 255 { p.may_alpha = true } }
+        r = Rows { op: .Index, step: 1, ..r }
+    } else if kind == 3 {
+        if bits == 16 {
+            p.may_alpha = true
+            r.a = [0, 0, 0, 1]
+        } else if bits == 8 { r.a = [0, 0, 0, ABSENT] } else { fail variant("TGA-Graustufen mit $bits Bit") }
+    } else if bits == 24 { r.a = [2, 1, 0, ABSENT] } else if bits == 15 || bits == 16 {
+        p.may_alpha = attr > 0 && bits == 16
+        r = Rows { op: .Fields, bits: 16, a: [0x7C00, 0x3E0, 0x1F, if p.may_alpha { 0x8000 } else { 0 }], ..r }
+    } else { fail variant("TGA mit $bits Bit je Bildpunkt") }
+    let _ = p.alloc(w, h, .Bgra8, want)?
+    if kind == 1 && bits == 16 {
+        let wide = kova.sys.zeros(n * 4)
+        for i in 0..least(n, src.len() / 2) {
+            let q = le16(src, i * 2)
+            let v = if q < pal.len() { pal[q.to_u64()] } else { 0xFF00_0000u32 }
+            for c in 0..4u32 { wide[i * 4 + c.to_u64()] = (v >> (c * 8)).to_u8() }
+        }
+        p.fill(wide, [], Rows { op: .Bytes, st: w.to_u64() * 4, step: 4, a: [2, 1, 0, 3], ..r }, want)
+        return
+    }
+    p.fill(src, pal, r, want)
+}
+fn tga_entry(m: [u8], i: u64, bits: u32) -> u32 {
+    if bits == 32 { return le32(m, i * 4) }
+    if bits == 24 { return 0xFF00_0000 | le16(m, i * 3) | (u8at(m, i * 3 + 2) << 16) }
+    let v = le16(m, i * 2)
+    let up = (((v >> 10) & 31) * 527 + 23) >> 6
+    0xFF00_0000 | (up << 16) | ((((v >> 5) & 31) * 527 + 23) >> 6 << 8) | (((v & 31) * 527 + 23) >> 6)
+}
+fn no_alpha(s: [u8]) -> bool {
+    let i: u64 = 3
+    while i < s.len() {
+        if s[i] != 0 { return false }
+        i += 4
+    }
+    true
+}
+@overflow(wrap)
+fn tga_unpack(s: [u8], n: u64, step: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while out.len() < n && i < s.len() {
+        let c = s[i].to_u64()
+        let run = (c & 127) + 1
+        i += 1
+        if c < 128 {
+            let k = least(least(run * step, s.len() - i), n - out.len())
+            out.push_bytes(s[i..i + k])
+            i += run * step
+        } else {
+            if i + step > s.len() { break }
+            for _ in 0..run { if out.len() + step <= n { out.push_bytes(s[i..i + step]) } }
+            i += step
+        }
+    }
+    out
+}

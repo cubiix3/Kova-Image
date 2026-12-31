@@ -1,0 +1,124 @@
+namespace kova.codec
+
+pub extern service AvifLib {
+    fn new() -> u64 = "avifDecoderCreate"
+    fn free(d: u64) = "avifDecoderDestroy"
+    fn input(d: u64, p: u64, n: u64) -> i32 = "avifDecoderSetIOMemory"
+    fn parse(d: u64) -> i32 = "avifDecoderParse"
+    fn next(d: u64) -> i32 = "avifDecoderNextImage"
+    fn reset(d: u64) -> i32 = "avifDecoderReset"
+    fn text(r: i32) -> u64 = "avifResultToString"
+    fn rgb_defaults(rgb: u64, img: u64) = "avifRGBImageSetDefaults"
+    fn to_rgb(img: u64, rgb: u64) -> i32 = "avifImageYUVToRGB"
+    fn crop(rect: u64, clap: u64, w: u32, h: u32, diag: u64) -> i32 = "avifCropRectFromCleanApertureBox"
+    fn empty() -> u64 = "avifImageCreateEmpty"
+    fn view(dst: u64, src: u64, rect: u64) -> i32 = "avifImageSetViewRect"
+    fn drop_image(i: u64) = "avifImageDestroy"
+}
+// avifDecoder and avifImage of libavif 1 on 64 bit.
+const DEC_THREADS: u64 = 4
+const DEC_NO_LIMIT: u64 = 32
+const DEC_STRICT: u64 = 40
+const DEC_IMAGE: u64 = 48
+const DEC_COUNT: u64 = 60
+const DEC_DURATION: u64 = 96
+const AVIF_NO_IMAGES: i32 = 16
+const DEC_REPEAT: u64 = 136
+
+/// Opens a file and reads its structure. The result needs `AvifLib.free`.
+fn avif_open(d: u64, n: u64, threads: u64) -> u64 needs { kova.sys.Raw, AvifLib } fails { DecodeError } {
+    let c = AvifLib.new()
+    if c == 0 { fail DecodeError { kind: .Decoder, what: "libavif lässt sich nicht starten" } }
+    kova.sys.wr32(c, DEC_THREADS, threads.to_u32())
+    kova.sys.wr32(c, DEC_NO_LIMIT, 0)
+    kova.sys.wr32(c, DEC_STRICT, 0)
+    let rc = AvifLib.input(c, d, n)
+    if rc == 0 { rc = AvifLib.parse(c) }
+    if rc != 0 {
+        AvifLib.free(c)
+        fail bad("libavif: ${kova.sys.cstr_at(AvifLib.text(rc), 100)}")
+    }
+    c
+}
+/// Converts the decoder's current image to interleaved pixels at `out`.
+fn avif_rgb(img: u64, out: u64, stride: u64, deep: bool, threads: u64) needs { kova.sys.Raw, AvifLib } fails { DecodeError } {
+    let rgb = kova.sys.zeros(64)
+    let ra = addr(rgb)
+    AvifLib.rgb_defaults(ra, img)
+    kova.sys.wr32(ra, 8, if deep { 16 } else { 8 })
+    kova.sys.wr32(ra, 12, if deep { 1 } else { 4 })
+    kova.sys.wr32(ra, 40, threads.to_u32())
+    kova.sys.wr64(ra, 48, out)
+    kova.sys.wr32(ra, 56, stride.to_u32())
+    let rc = AvifLib.to_rgb(img, ra)
+    kova.sys.hold(rgb)
+    if rc != 0 { fail bad("libavif: ${kova.sys.cstr_at(AvifLib.text(rc), 100)}") }
+}
+
+pub fn avif(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, AvifLib, Cicp, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "libavif/dav1d"
+    p.format = "AVIF"
+    let c = avif_open(addr(d), d.len(), want.threads)?
+    defer AvifLib.free(c)
+    let img = kova.sys.rd64(c, DEC_IMAGE)
+    let w = kova.sys.rd32(img, 0)
+    let h = kova.sys.rd32(img, 4)
+    if pyramid_bytes(w, h) > want.budget { fail DecodeError { kind: .Limit, what: "Das Bild mit $w x $h Bildpunkten ist zu groß" } }
+    if !avif_image(c, want, mut p)? { fail bad("Die AVIF-Datei enthält kein Bild") }
+    p.frames = max32(kova.sys.rd32(c, DEC_COUNT), 1)
+    if p.frames > 1 { p.variant = "${p.variant}, Animation mit ${p.frames} Einzelbildern" }
+    kova.sys.hold(d)
+}
+
+/// Decodes the next image of the file. False when there is none left.
+fn avif_image(c: u64, want: Want, mut p: Picture) -> bool needs { kova.sys.Raw, AvifLib, Cicp, std.tasks.Tasks } fails { DecodeError } {
+    let rc = AvifLib.next(c)
+    if rc == AVIF_NO_IMAGES { return false }
+    if rc != 0 { fail bad("libavif: ${kova.sys.cstr_at(AvifLib.text(rc), 100)}") }
+    let img = kova.sys.rd64(c, DEC_IMAGE)
+    let (w, h) = (kova.sys.rd32(img, 0), kova.sys.rd32(img, 4))
+    p.depth = kova.sys.rd32(img, 8)
+    let sub = match kova.sys.rd32(img, 12) { 1 => "4:4:4", 2 => "4:2:2", 3 => "4:2:0", _ => "Graustufen" }
+    p.may_alpha = kova.sys.rd64(img, 64) != 0
+    p.variant = "${p.depth} Bit, $sub${if p.may_alpha { ", Alpha" } else { "" }}"
+    p.space = "YCbCr"
+    p.icc = kova.sys.bytes_at(kova.sys.rd64(img, 88), kova.sys.rd64(img, 96))
+    p.exif = kova.sys.bytes_at(kova.sys.rd64(img, 168), kova.sys.rd64(img, 176))
+    if kova.sys.rd64(img, 216) != 0 { p.fact("Gain Map", "vorhanden, gezeigt wird das Basisbild") }
+
+    p.orient = avif_turn(img)
+    let shown = img
+    let view = AvifLib.empty()
+    defer AvifLib.drop_image(view)
+    if kova.sys.rd32(img, 116) & 2 != 0 && view != 0 {
+        let rect = kova.sys.zeros(16)
+        let diag = kova.sys.zeros(256)
+        if AvifLib.crop(addr(rect), img + 128, w, h, addr(diag)) != 0 && AvifLib.view(view, img, addr(rect)) == 0 {
+            shown = view
+            w = kova.sys.rd32(view, 0)
+            h = kova.sys.rd32(view, 4)
+        }
+        kova.sys.hold(rect)
+        kova.sys.hold(diag)
+    }
+    let transfer = kova.sys.rd16(img, 106).to_u32()
+    let primaries = kova.sys.rd16(img, 104).to_u32()
+    let wide = p.icc.len() == 0 && (is_hdr(transfer) || primaries == 9 || primaries == 11 || primaries == 12)
+    let deep = p.depth > 8 || wide
+    let at = p.alloc(w, h, if deep { .Rgba16 } else { .Bgra8 }, want)?
+    avif_rgb(shown, at, p.stride, deep, want.threads)?
+    if wide { apply_cicp(mut p, transfer, primaries, kova.sys.rd16(img, 110).to_f32(), want)? }
+    true
+}
+
+fn avif_turn(img: u64) -> u32 needs { kova.sys.Raw } {
+    let turn = kova.sys.rd32(img, 116)
+    turned(if turn & 4 != 0 { kova.sys.rd8(img, 160).to_u32() } else { 0 }, if turn & 8 != 0 { kova.sys.rd8(img, 161).to_u32() } else { 2 })
+}
+
+/// EXIF orientation for a rotation (quarter turns to the left) followed by a mirror
+/// (0 swaps top and bottom, 1 left and right, 2 none), the order MIAF prescribes.
+pub fn turned(quarter: u32, mirror: u32) -> u32 {
+    let t: [u32; 12] = [4, 2, 1, 5, 7, 8, 2, 4, 3, 7, 5, 6]
+    t[((quarter & 3) * 3 + min32(mirror, 2)).to_u64()]
+}

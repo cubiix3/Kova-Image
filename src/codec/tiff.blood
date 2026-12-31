@@ -1,0 +1,391 @@
+namespace kova.codec
+
+pub shareable extern service TiffLib {
+    fn open(@ptr name: [u8], @ptr mode: [u8], user: u64, read: u64, write: u64, seek: u64, close: u64, size: u64, map: u64, unmap: u64) -> u64 = "TIFFClientOpen"
+    fn close(t: u64) = "TIFFClose"
+    fn quiet_errors(f: u64) -> u64 = "TIFFSetErrorHandler"
+    fn quiet_warnings(f: u64) -> u64 = "TIFFSetWarningHandler"
+    fn pages(t: u64) -> u32 = "TIFFNumberOfDirectories"
+    fn page(t: u64, n: u32) -> i32 = "TIFFSetDirectory"
+    // Variadic in C. On 64 bit Windows pointers and integers travel like ordinary arguments.
+    fn get16(t: u64, tag: u32, mut v: u16) -> i32 = "TIFFGetFieldDefaulted"
+    fn get32(t: u64, tag: u32, mut v: u32) -> i32 = "TIFFGetFieldDefaulted"
+    fn list16(t: u64, tag: u32, mut n: u16, mut p: u64) -> i32 = "TIFFGetField"
+    fn list32(t: u64, tag: u32, mut n: u32, mut p: u64) -> i32 = "TIFFGetField"
+    fn maps(t: u64, tag: u32, mut r: u64, mut g: u64, mut b: u64) -> i32 = "TIFFGetField"
+    fn put(t: u64, tag: u32, v: i32) -> i32 = "TIFFSetField"
+    fn tiled(t: u64) -> i32 = "TIFFIsTiled"
+    fn strip_size(t: u64, rows: u32) -> i64 = "TIFFVStripSize"
+    fn tile_size(t: u64) -> i64 = "TIFFTileSize"
+    fn tile_row(t: u64) -> i64 = "TIFFTileRowSize"
+    fn row_size(t: u64) -> i64 = "TIFFScanlineSize"
+    fn strip(t: u64, i: u32, buf: u64, n: i64) -> i64 = "TIFFReadEncodedStrip"
+    fn tile_at(t: u64, x: u32, y: u32, z: u32, s: u16) -> u32 = "TIFFComputeTile"
+    fn strip_at(t: u64, row: u32, s: u16) -> u32 = "TIFFComputeStrip"
+    fn tile(t: u64, i: u32, buf: u64, n: i64) -> i64 = "TIFFReadEncodedTile"
+    fn rgba(t: u64, w: u32, h: u32, out: u64, orient: i32, stop: i32) -> i32 = "TIFFReadRGBAImageOriented"
+    fn offset_of(t: u64, i: u32) -> u64 = "TIFFGetStrileOffset"
+    fn bytes_in(t: u64, i: u32) -> u64 = "TIFFGetStrileByteCount"
+    fn bands(j: TiffJob, from: u32, to: u32) -> u32 = "kv_tiff_bands"
+}
+
+const T_BITS: u32 = 258
+const T_COMPRESSION: u32 = 259
+const T_PHOTO: u32 = 262
+const T_SAMPLES: u32 = 277
+const T_ROWS: u32 = 278
+const T_PLANAR: u32 = 284
+const T_FORMAT: u32 = 339
+
+/// One pass over the image. Every worker opens the file for itself, libtiff handles are not shared.
+@derive(Copy) @repr(C)
+pub struct TiffJob {
+    r: Rows
+    data: u64
+    n: u64
+    page: u32
+    /// Value for TIFFTAG_JPEGCOLORMODE or TIFFTAG_SGILOGDATAFMT, chosen by `tune`.
+    tune: u32
+    plane: u32
+    /// Rows per band and their number.
+    rows: u32
+    count: u32
+    /// Samples per pixel within a plane, and their width when they need unpacking.
+    wide: u32
+    odd: u32
+    float: u32
+    pal: u64
+    pn: u64
+    dst: u64
+    stride: u64
+}
+
+fn tiff_open(m: Memory) -> u64 needs { kova.sys.Raw, TiffLib, Hooks } {
+    TiffLib.open(b"image\0", b"r\0", m.at(), Hooks.tif_read().raw(), Hooks.tif_write().raw(), Hooks.tif_seek().raw(), Hooks.tif_close().raw(), Hooks.tif_size().raw(), Hooks.tif_map().raw(), Hooks.tif_unmap().raw())
+}
+fn tiff_tune(t: u64, how: u32) needs { TiffLib } {
+    if how == 1 { let _ = TiffLib.put(t, 65538, 1) }
+    if how == 2 { let _ = TiffLib.put(t, 65560, 0) }
+}
+
+/// Decodes bands `from..to` and paints them. Returns how many failed.
+@c_fn("kv_tiff_bands")
+fn tiff_bands(j: TiffJob, from: u32, to: u32) -> u32 {
+    provide { std.Unsafe, kova.sys.Win, kova.sys.Com, TiffLib, Hooks, Px } {
+        let m = Memory { cells: [j.data, j.n, 0] }
+        defer kova.sys.hold(m)
+        let t = tiff_open(m)
+        if t == 0 { return to - from }
+        defer TiffLib.close(t)
+        if TiffLib.page(t, j.page) == 0 { return to - from }
+        tiff_tune(t, j.tune)
+        let row = j.r.st
+        let tiled = TiffLib.tiled(t) != 0
+        let band = kova.sys.zeros(row * j.rows.to_u64())
+        let ba = addr(band)
+        defer kova.sys.hold(band)
+        let tile = kova.sys.zeros(if tiled { TiffLib.tile_size(t).to_u64() } else { 0 })
+        let ta = addr(tile)
+        defer kova.sys.hold(tile)
+        let across: u64 = if tiled { TiffLib.tile_row(t).to_u64() } else { 0 }
+        let tw: u32 = 0
+        let _ = TiffLib.get32(t, 322, mut tw)
+        let failed: u32 = 0
+        for b in from..to {
+            let y = b * j.rows
+            let lines = min32(j.rows, j.r.h - y)
+            let broken = false
+            let _ = kova.sys.Win.fill(ba, 0, band.len())
+            if tiled {
+                let x: u32 = 0
+                let at: u64 = 0
+                while x < j.r.w && at < row {
+                    let _ = kova.sys.Win.fill(ta, 0, tile.len())
+                    if TiffLib.tile(t, TiffLib.tile_at(t, x, y, 0, j.plane.to_u16()), ta, tile.len().to_i64()) < 0 { broken = true }
+                    let n = least(across, row - at)
+                    for i in 0..lines.to_u64() { let _ = kova.sys.Win.memcpy(ba + i * row + at, ta + i * across, n) }
+                    x += tw
+                    at += across
+                }
+            } else if TiffLib.strip(t, TiffLib.strip_at(t, y, j.plane.to_u16()), ba, (row * lines.to_u64()).to_i64()) < 0 { broken = true }
+            if broken { failed += 1 }
+            let r = Rows { h: lines, ..j.r }
+            let size = row * lines.to_u64()
+            let to_px = j.dst + y.to_u64() * j.stride
+            if j.odd > 0 {
+                let flat = unpack_samples(band, row, lines, j.r.w * j.wide, j.odd, j.float != 0)
+                Px.rows(addr(flat), flat.len(), to_px, lines.to_u64() * j.stride, j.pal, j.pn, Rows { st: (j.r.w * j.wide).to_u64() * 4, ..r }, 0, lines)
+                kova.sys.hold(flat)
+            } else { Px.rows(ba, size, to_px, lines.to_u64() * j.stride, j.pal, j.pn, r, 0, lines) }
+        }
+        failed
+    }
+}
+
+/// Samples of 1 to 32 bits, first one in the high bits, to 32 bit numbers. 24 bit floats become 32 bit floats.
+@overflow(wrap)
+pub fn unpack_samples(s: [u8], row: u64, h: u32, n: u32, bits: u32, float: bool) -> Vec<u8> {
+    let o = Vec.with_capacity<u8>(n.to_u64() * h.to_u64() * 4)
+    for y in 0..h.to_u64() {
+        let at = y * row
+        let acc: u64 = 0
+        let have: u32 = 0
+        for _ in 0..n {
+            // libtiff swaps 24 bit samples into machine order.
+            let v: u32 = 0
+            if bits == 24 {
+                v = u8at(s, at) | (u8at(s, at + 1) << 8) | (u8at(s, at + 2) << 16)
+                at += 3
+                if float && v != 0 { v = ((v & 0x80_0000) << 8) | ((((v >> 16) & 0x7F) + 64) << 23) | ((v & 0xFFFF) << 7) }
+            } else {
+                while have < bits {
+                    acc = (acc << 8) | u8at(s, at).to_u64()
+                    at += 1
+                    have += 8
+                }
+                have -= bits
+                v = ((acc >> have) & ((1u64 << bits) - 1)).to_u32()
+            }
+            o.push(v.to_u8())
+            o.push((v >> 8).to_u8())
+            o.push((v >> 16).to_u8())
+            o.push((v >> 24).to_u8())
+        }
+    }
+    o
+}
+
+fn squeeze_name(c: u32) -> str {
+    match c {
+        1 => "unkomprimiert", 2 | 3 => "CCITT Gruppe 3", 4 => "CCITT Gruppe 4", 5 => "LZW", 6 => "JPEG (alt)", 7 => "JPEG", 8 | 32946 => "Deflate"
+        32773 => "PackBits", 32809 => "ThunderScan", 32766 => "NeXT", 34676 | 34677 => "SGI Log", 34712 => "JPEG 2000", 34887 => "LERC", 34925 => "LZMA"
+        50000 => "Zstandard", 50001 => "WebP", 50002 => "JPEG XL", _ => "Kompression $c"
+    }
+}
+
+pub fn tiff(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Px, Tone, TiffLib, Opj, WebpLib, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "libtiff"
+    p.format = if le16(d, 2) == 43 || be16(d, 2) == 43 { "BigTIFF" } else { "TIFF" }
+    let _ = TiffLib.quiet_errors(0)
+    let _ = TiffLib.quiet_warnings(0)
+    let m = memory(d)
+    defer kova.sys.hold(m)
+    let t = tiff_open(m)
+    if t == 0 { fail bad("libtiff kann den Dateikopf nicht lesen") }
+    defer TiffLib.close(t)
+    p.pages = max32(TiffLib.pages(t), 1)
+    let page = min32(want.page, p.pages - 1)
+    if page > 0 && TiffLib.page(t, page) == 0 { fail bad("Die Seite ${page + 1} ist beschädigt") }
+    let w: u32 = 0
+    let h: u32 = 0
+    let _ = TiffLib.get32(t, 256, mut w)
+    let _ = TiffLib.get32(t, 257, mut h)
+    if w == 0 || h == 0 { fail bad("TIFF ohne gültige Größe") }
+    if pyramid_bytes(w, h) > want.budget { fail DecodeError { kind: .Limit, what: "Das Bild mit $w x $h Bildpunkten ist zu groß" } }
+    let comp = tiff16(t, T_COMPRESSION, 1)
+    let photo = tiff16(t, T_PHOTO, 0xFFFF)
+    let tune: u32 = if comp == 7 && photo == 6 { 1 } else if comp == 34676 || comp == 34677 { 2 } else { 0 }
+    tiff_tune(t, tune)
+    let bits = tiff16(t, T_BITS, 1)
+    let n = max32(tiff16(t, T_SAMPLES, 1), 1)
+    let form = tiff16(t, T_FORMAT, 1)
+    let split = tiff16(t, T_PLANAR, 1) == 2 && n > 1
+    if photo == 0xFFFF { photo = if n >= 3 { 2 } else { 1 } }
+    p.orient = tiff16(t, 274, 1)
+    p.exif = exif_of_tiff(d)
+    let len: u32 = 0
+    let ptr: u64 = 0
+    if TiffLib.list32(t, 34675, mut len, mut ptr) != 0 && ptr != 0 { p.icc = kova.sys.bytes_at(ptr, len.to_u64()) }
+    let float = form == 3
+    let log = tune == 2
+    let base: u32 = match photo { 2 | 6 | 8 | 9 | 10 => 3, 5 => 4, _ => 1 }
+    if log { base = if photo == 32845 { 3 } else { 1 } }
+    let space = match photo { 0 | 1 | 4 => "Graustufen", 2 => "RGB", 3 => "Palette", 5 => "CMYK", 6 => "YCbCr", 8 | 9 | 10 => "Lab", 32844 | 32845 => "LogLuv", _ => "Graustufen" }
+    p.space = space.clone()
+    p.depth = bits
+    p.page_word = "Seite"
+    p.variant = "$bits Bit ${if float { "Fließkomma " } else { "" }}$space, ${squeeze_name(comp)}${if TiffLib.tiled(t) != 0 { ", Kacheln" } else { "" }}${if split { ", getrennte Ebenen" } else { "" }}"
+
+    if comp == 50001 || comp == 50002 || comp == 34712 || comp == 33003 || comp == 33005 {
+        tiff_parts(d, t, comp, w, h, want, mut p)?
+        return
+    }
+    // Subsampled colour and exotic photometrics go through libtiff's own converter.
+    if (photo == 6 && tune == 0) || photo == 10 {
+        let at = p.alloc(w, h, .Rgba8Direct, want)?
+        if TiffLib.rgba(t, w, h, at, p.orient.to_i32(), 0) == 0 { fail bad("libtiff kann die Bilddaten nicht umwandeln") }
+        return
+    }
+    if n < base { fail bad("TIFF: $n Kanäle reichen für $space nicht aus") }
+    if bits == 0 || (bits > 32 && bits != 64) || form > 4 { fail variant("TIFF mit $bits Bit je Kanal, Zahlenformat $form") }
+    let alpha: u32 = ABSENT
+    let count: u16 = 0
+    if n > base && base != 4 && photo != 3 {
+        alpha = base
+        if TiffLib.list16(t, 338, mut count, mut ptr) != 0 && count > 0 && ptr != 0 { p.premultiplied = kova.sys.rd16(ptr, 0) == 1 }
+        p.may_alpha = true
+    }
+
+    let odd: u32 = if bits == 8 || bits == 16 || bits == 32 || bits == 64 { 0 } else { bits }
+    let kind: Num = if odd > 0 { if float { .F32 } else { .U32 } } else if float { if bits == 16 { .F16 } else if bits == 32 { .F32 } else { .F64 } } else {
+        match (bits, form) { (8, 2) => .S8, (16, 2) => .S16, (32, 2) => .S32, (64, _) => .S64, (8, _) => .U8, (16, _) => .U16, _ => .U32 }
+    }
+    let lab = photo == 8 || photo == 9
+    let raw: Raw = if base == 4 { .Cmyk8 } else if float { .LinearF32 } else if bits > 8 || lab { .Rgba16 } else { .Bgra8 }
+    let out: u32 = match raw { .Rgba16 => 8, .LinearF32 => 16, _ => 4 }
+    let at = p.alloc(w, h, raw, want)?
+    let tiled = TiffLib.tiled(t) != 0
+    let rows: u32 = 0
+    let _ = TiffLib.get32(t, if tiled { 323 } else { T_ROWS }, mut rows)
+    rows = if rows == 0 || rows > h { h } else { rows }
+    let st = TiffLib.row_size(t)
+    // A row that does not fit its own pixels means that the header contradicts itself.
+    let inside: u32 = if split { 1 } else { n }
+    if st <= 0 || st.to_u64() < (w.to_u64() * (bits * inside).to_u64() + 7) / 8 || st.to_u64() * rows.to_u64() > want.budget.saturating_mul(4) { fail bad("TIFF mit widersprüchlichen Größenangaben") }
+    let job = TiffJob {
+        r: Rows { op: .Samples, w, h, st: st.to_u64(), step: kind.size().to_u32() * inside, kind, out }
+        data: addr(d), n: d.len(), page, tune, plane: 0, rows, count: (h + rows - 1) / rows, wide: inside, odd, float: if float { 1 } else { 0 }
+        pal: 0, pn: 0, dst: at, stride: p.stride
+    }
+
+    let failed: u32 = 0
+    let total = job.count
+    let grey = base == 1
+    let pal: Vec<u32> = []
+    if photo == 3 {
+        if !(bits == 1 || bits == 2 || bits == 4 || bits == 8) { fail variant("TIFF mit Palette und $bits Bit") }
+        pal = tiff_palette(t, bits)?
+    } else if grey && (bits == 1 || bits == 2 || bits == 4) && alpha == ABSENT && !float {
+        for i in 0..1u32 << bits {
+            let v = i * 255 / ((1u32 << bits) - 1)
+            pal.push(0xFF00_0000 | (if photo == 0 { 255 - v } else { v }) * 0x1_0101)
+        }
+    }
+    if pal.len() > 0 && n == 1 {
+        failed = job.run(Rows { op: .Index, bits, ..job.r }, 0, pal, want.threads)
+    } else if pal.len() > 0 { fail variant("TIFF mit Palette und $n Kanälen") } else {
+        let full: f32 = match raw { .Rgba16 => 65535.0, .LinearF32 => 1.0, _ => 255.0 }
+        let top: f32 = if float { 1.0 } else if form == 2 { ((1u64 << (least(bits.to_u64(), 63) - 1)) - 1).to_f32() } else { ((1u64 << least(bits.to_u64(), 63)) - 1).to_f32() }
+        let size = if odd > 0 { 4u32 } else { bits / 8 }
+        let k = full / top
+        let b: f32 = 0.0
+        if form == 2 && !lab {
+            // Signed integers show their whole range, the smallest value is black.
+            k = full / (2.0 * top + 1.0)
+            b = full * (top + 1.0) / (2.0 * top + 1.0)
+        }
+        if photo == 0 || base == 4 {
+            k = - k
+            b = full - b
+        }
+        let passes: u32 = if split { if grey { 1 } else { base } + (if alpha == ABSENT { 0 } else { 1 }) } else { 1 }
+        for z in 0..passes {
+            let a: [u32; 4] = [KEEP, KEEP, KEEP, if alpha == ABSENT && base != 4 && z == 0 { ABSENT } else { KEEP }]
+            let r = Rows { k: [k, k, k, full / (if form == 2 { 2.0 * top + 1.0 } else { top })], b: [b, b, b, if alpha == ABSENT { full } else if form == 2 { full * 0.5 } else { 0.0 }], ..job.r }
+            for c in 0..(if base == 4 { 4u32 } else { 3 }) {
+                let from = if grey { 0 } else { c }
+                // Cmyk8 is C, M, Y, K in memory while slot 0 is the third byte of an 8 bit pixel.
+                let slot = if base == 4 && c < 3 { 2 - c } else { c }
+                if !split { a[slot.to_u64()] = from * size } else if from == z { a[slot.to_u64()] = 0 }
+            }
+            if base == 4 {
+                r.k[3] = k
+                r.b[3] = b
+            }
+            if alpha != ABSENT { if !split { a[3] = alpha * size } else if z == passes - 1 { a[3] = 0 } }
+            if lab {
+                // Lightness first, then the colour axes, which may be signed.
+                r.k = [65535.0 / top, 65536.0 / (top + 1.0), 65536.0 / (top + 1.0), 65535.0 / top]
+                if photo == 9 && bits == 16 { r.k[0] = 65535.0 / 65280.0 }
+                if photo == 8 {
+                    let only = [a[0], KEEP, KEEP, a[3]]
+                    failed += job.run(Rows { a: only, ..r }, z, [], want.threads)
+                    r.kind = if bits == 8 { .S8 } else { .S16 }
+                    r.b = [0.0, 32768.0, 32768.0, r.b[3]]
+                    a = [KEEP, a[1], a[2], KEEP]
+                }
+            }
+            r.a = a
+            failed += job.run(r, z, [], want.threads)
+        }
+        // Counts and labels in 32 bit files rarely reach the top of their range.
+        if bits == 32 && !float && grey && n == 1 && !lit(at, p.stride * h.to_u64()) {
+            let r = Rows { a: [0, 0, 0, ABSENT], k: [1.0, 1.0, 1.0, 1.0], b: [0.0, 0.0, 0.0, 65535.0], ..job.r }
+            let _ = job.run(r, 0, [], want.threads)
+            p.note("Die Werte sind sehr klein und werden als 16 Bit gezeigt")
+        }
+        if lab { lab_to_srgb(p, want.threads) }
+        if log && photo == 32845 { recolour(p, [3.2404542, - 1.5371385, - 0.4985314, - 0.9692660, 1.8760108, 0.0415560, 0.0556434, - 0.2040259, 1.0572252]) }
+        if float { stretch(mut p, grey && !log) }
+    }
+    if failed >= total && total > 0 { fail bad("libtiff kann die Bilddaten nicht lesen") }
+    if failed > 0 { p.note("$failed von $total Abschnitten sind beschädigt oder fehlen") }
+}
+/// Strips or tiles that are complete pictures of a codec libtiff was built without.
+fn tiff_parts(d: [u8], t: u64, comp: u32, w: u32, h: u32, want: Want, mut p: Picture) needs { kova.sys.Raw, TiffLib, Px, Opj, WebpLib, std.tasks.Tasks } fails { DecodeError } {
+    let tiled = TiffLib.tiled(t) != 0
+    let (cw, ch) = (w, h)
+    let _ = TiffLib.get32(t, if tiled { 323 } else { T_ROWS }, mut ch)
+    if tiled { let _ = TiffLib.get32(t, 322, mut cw) }
+    if cw == 0 || ch == 0 { fail bad("TIFF mit widersprüchlichen Größenangaben") }
+    let at = p.alloc(w, h, .Bgra8, want)?
+    let across = (w.to_u64() + cw.to_u64() - 1) / cw.to_u64()
+    let down = (h.to_u64() + ch.to_u64() - 1) / ch.to_u64()
+    for i in 0..across * down {
+        let part = clip(d, TiffLib.offset_of(t, i.to_u32()), TiffLib.bytes_in(t, i.to_u32()))
+        let q = Picture {}
+        defer q.drop_pixels()
+        let full = Want { path: "", budget: want.budget, threads: want.threads }
+        match comp {
+            50001 => webp(part, full, mut q)?
+            50002 => fail variant("TIFF mit JPEG-XL-Kacheln")
+            _ => jp2(part, full, mut q)?
+        }
+        if !(q.raw is .Bgra8) { fail variant("TIFF mit ungewöhnlichen Kacheln") }
+        p.may_alpha = p.may_alpha || q.may_alpha
+        let x = i % across * cw.to_u64()
+        let y = i / across * ch.to_u64()
+        let n = least(q.w.to_u64(), w.to_u64() - x) * 4
+        for k in 0..least(q.h.to_u64(), h.to_u64() - y) { let _ = kova.sys.Win.memcpy(at + (y + k) * p.stride + x * 4, q.buf + k * q.stride, n) }
+    }
+}
+fn tiff16(t: u64, tag: u32, other: u32) -> u32 needs { TiffLib } {
+    let v: u16 = 0
+    if TiffLib.get16(t, tag, mut v) == 0 { return other }
+    v.to_u32()
+}
+fn TiffJob.run(j: TiffJob, r: Rows, plane: u32, pal: [u32], threads: u64) -> u32 needs { kova.sys.Raw, TiffLib, std.tasks.Tasks } {
+    let q = TiffJob { r, plane, odd: if r.op is .Index { 0 } else { j.odd }, pal: kova.sys.Win.addr32(pal, 0, 0), pn: pal.len(), ..j }
+    let n = least(threads, j.count.to_u64())
+    if n < 2 || j.stride * j.r.h.to_u64() < 1_048_576 { return TiffLib.bands(q, 0, j.count) }
+    let bad: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let step = (j.count.to_u64() + n - 1) / n
+    std.tasks.for_n_unordered(n, threads) { i =>
+        let a = least(i * step, q.count.to_u64())
+        let b = least(a + step, q.count.to_u64())
+        if a < b { let _ = bad.fetch_add(TiffLib.bands(q, a.to_u32(), b.to_u32()).to_u64(), .Relaxed) }
+    }
+    bad.load(.Relaxed).to_u32()
+}
+fn tiff_palette(t: u64, bits: u32) -> Vec<u32> needs { kova.sys.Raw, TiffLib } fails { DecodeError } {
+    let (r, g, b) = (0u64, 0u64, 0u64)
+    if TiffLib.maps(t, 320, mut r, mut g, mut b) == 0 { fail bad("TIFF mit Palette, aber ohne Farbtabelle") }
+    let c = [r, g, b]
+    let n = 1u64 << bits
+    let top: u32 = 0
+    for q in 0..3u64 { for i in 0..n { top = max32(top, kova.sys.rd16(c[q], i * 2).to_u32()) } }
+    // Old writers stored 8 bit values in the 16 bit table.
+    let sh: u32 = if top < 256 { 0 } else { 8 }
+    let pal: Vec<u32> = []
+    for i in 0..n {
+        let v: u32 = 0xFF
+        for q in 0..3u64 { v = (v << 8) | (kova.sys.rd16(c[q], i * 2).to_u32() >> sh) }
+        pal.push(v)
+    }
+    pal
+}
+/// True when a 16 bit picture has any value that shows.
+fn lit(at: u64, n: u64) -> bool needs { std.Unsafe } {
+    for i in 0..n / 8 { if kova.sys.rd16(at, i * 8) > 1 { return true } }
+    false
+}

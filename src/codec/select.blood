@@ -1,0 +1,134 @@
+namespace kova.codec
+
+/// Every library a decoder may call.
+pub layer Codecs = { Turbo, Pngs, Av, Bc, Px, Tone, Cicp, Opj, WebpLib, TiffLib, AvifLib, HeifLib, JxlLib, Deflate, Resvg, ExrLib, ExrHooks, RawLib, KtxLib, Pack, Layers, Wic }
+
+/// One way to read a format.
+@derive(Copy, Eq)
+enum Way { Jpeg, Png, Gif, Bmp, Dib, Ico, Ani, Icns, Webp, Avif, Heif, Jxl, Jp2, Tiff, Svg, Zip, Exr, Raw, Ktx, Ktx2, Pvr, Pnm, Pfm, Farbfeld, Cineon, Hdr, Fits, Sgi, Xbm, Xpm, Xwd, Psd, Xcf, Iff, Dds, Tga, Wic, Ff(u32) }
+
+fn run(m: Way, d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Codecs, std.tasks.Tasks } fails { DecodeError } {
+    match m {
+        .Jpeg => jpeg(d, want, mut p)?
+        .Png => png(d, want, mut p)?
+        .Gif => gif(d, want, mut p)?
+        .Bmp => bmp(d, false, want, mut p)?
+        .Dib => bmp(d, true, want, mut p)?
+        .Ico => ico(d, want, mut p)?
+        .Ani => ani(d, want, mut p)?
+        .Icns => icns(d, want, mut p)?
+        .Webp => webp(d, want, mut p)?
+        .Avif => avif(d, want, mut p)?
+        .Heif => heif(d, want, mut p)?
+        .Jxl => jxl(d, want, mut p)?
+        .Jp2 => jp2(d, want, mut p)?
+        .Tiff => tiff(d, want, mut p)?
+        .Svg => svg(d, want, mut p)?
+        .Zip => open_raster(d, want, mut p)?
+        .Exr => exr(d, want, mut p)?
+        .Raw => raw(d, want, mut p)?
+        .Ktx => ktx(d, want, mut p)?
+        .Ktx2 => ktx2(d, want, mut p)?
+        .Pvr => pvr(d, want, mut p)?
+        .Pnm => pnm(d, want, mut p)?
+        .Pfm => pfm(d, want, mut p)?
+        .Farbfeld => farbfeld(d, want, mut p)?
+        .Cineon => cineon(d, want, mut p)?
+        .Hdr => radiance(d, want, mut p)?
+        .Fits => fits(d, want, mut p)?
+        .Sgi => sgi(d, want, mut p)?
+        .Xbm => xbm(d, want, mut p)?
+        .Xpm => xpm(d, want, mut p)?
+        .Xwd => xwd(d, want, mut p)?
+        .Psd => psd(d, want, mut p)?
+        .Xcf => xcf(d, want, mut p)?
+        .Iff => iff(d, want, mut p)?
+        .Wic => wic(d, want, mut p)?
+        .Dds => dds(d, want, mut p)?
+        .Tga => tga(d, want, mut p)?
+        .Ff(i) => ffmpeg(d, FF_NAMES[i.to_u64()], want, mut p)?
+    }
+}
+const FF_NAMES: [str; 20] = ["mjpeg", "png", "targa", "gif", "bmp", "webp", "jpeg2000", "tiff", "jpegls", "qoi", "pcx", "xbm", "xpm", "xwd", "sgi", "sunrast", "dpx", "photocd", "pgx", "wbmp"]
+
+fn ways(k: Kind) -> Vec<Way> {
+    match k {
+        .Jpeg => [.Jpeg, .Ff(0)]
+        .Png => [.Png, .Ff(1)]
+        .Gif => [.Gif, .Ff(3)]
+        .Bmp => [.Bmp, .Ff(4)]
+        .Dib => [.Dib]
+        .Ico | .Cur => [.Ico]
+        .Ani => [.Ani]
+        .Icns => [.Icns]
+        .Webp => [.Webp, .Ff(5)]
+        .Avif => [.Avif, .Heif]
+        .Heif => [.Heif, .Avif]
+        .Jxl => [.Jxl]
+        .Jp2 => [.Jp2, .Ff(6)]
+        .Tiff => [.Tiff, .Ff(7)]
+        .Dds => [.Dds]
+        .Jxr => [.Wic]
+        .Svg => [.Svg]
+        .OpenRaster => [.Zip]
+        .Exr => [.Exr]
+        .Raw => [.Raw]
+        .Ktx => [.Ktx]
+        .Ktx2 => [.Ktx2]
+        .Pvr => [.Pvr]
+        .Psd => [.Psd]
+        .Xcf => [.Xcf]
+        .Iff => [.Iff]
+        .Pnm => [.Pnm]
+        .Pfm => [.Pfm]
+        .Farbfeld => [.Farbfeld]
+        .Cineon => [.Cineon]
+        .Hdr => [.Hdr]
+        .Fits => [.Fits]
+        .JpegLs => [.Ff(8)]
+        .Qoi => [.Ff(9)]
+        .Pcx => [.Ff(10)]
+        .Xbm => [.Xbm, .Ff(11)]
+        .Xpm => [.Xpm, .Ff(12)]
+        .Xwd => [.Xwd, .Ff(13)]
+        .Sgi => [.Sgi, .Ff(14)]
+        .Sun => [.Ff(15)]
+        .Dpx => [.Ff(16)]
+        .PhotoCd => [.Ff(17)]
+        .Pgx => [.Ff(18)]
+        .Wbmp => [.Ff(19)]
+        .Tga => [.Tga, .Ff(2)]
+        _ => []
+    }
+}
+/// Formats that Windows may know a codec for.
+fn windows_may(k: Kind) -> bool { k is .Unknown | .Jpeg | .Png | .Gif | .Bmp | .Ico | .Cur | .Webp | .Avif | .Heif | .Jxl | .Tiff | .Dds | .Raw }
+
+/// Decodes a still picture with the best decoder for its content and falls back to others.
+pub fn open(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Codecs, std.tasks.Tasks } fails { DecodeError } {
+    let k = detect(clip(d, 0, 65536), want.path)
+    let first: Option<DecodeError> = .None
+    let lost = ""
+    let all = ways(k)
+    if windows_may(k) { all.push(.Wic) }
+    for m in all {
+        if want.stale() { fail DecodeError { kind: .Cancelled, what: "Abgebrochen" } }
+        let q = Picture {}
+        let failed: Option<DecodeError> = .None
+        run(m, d, want, mut q) catch { e => { failed = .Some(e) } }
+        if failed is .Some(e) {
+            q.drop_pixels()
+            if e.kind is .Limit | .Cancelled { fail e.clone() }
+            if first is .None { first = .Some(e.clone()) }
+            lost.push("${q.decoder} (${e.what}) ")
+            continue
+        }
+        p = q
+        break
+    } else {
+        if first is .Some(e) { fail e.clone() }
+        fail DecodeError { kind: .Unknown, what: "Das Format der Datei ist nicht bekannt" }
+    }
+    if lost.len() > 0 { p.note("Ersatz-Decoder benutzt nach: ${std.text.trim(lost)}") }
+    if p.format.len() == 0 { p.format = kind_name(k) }
+}

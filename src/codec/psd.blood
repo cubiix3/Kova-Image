@@ -1,0 +1,227 @@
+namespace kova.codec
+
+pub shareable extern service Pack {
+    fn rows(s: u64, sn: u64, d: u64, dn: u64, starts: u64, tn: u64) -> u32 = "kv_packbits"
+    fn unwhite8(p: u64, n: u64) = "kv_unwhite8"
+    fn unwhite16(p: u64, n: u64) = "kv_unwhite16"
+}
+/// Unpacks one row for each pair of neighbours in `starts` and counts those that came out whole.
+@c_fn("kv_packbits")
+fn packbits_rows(s: [u8], mut d: [u8], starts: [u64]) -> u32 {
+    let n = starts.len() - 1
+    let row = d.len() / n
+    let good: u32 = 0
+    for i in 0..n { good += packbits(clip(s, starts[i], starts[i + 1] - starts[i]), mut d[i * row..(i + 1) * row]) }
+    good
+}
+fn packbits(s: [u8], mut d: [u8]) -> u32 {
+    let i: u64 = 0
+    let x: u64 = 0
+    while x < d.len() && i + 1 < s.len() {
+        let c = s[i].to_u64()
+        i += 1
+        if c == 128 { continue }
+        if c < 128 {
+            let n = least(least(c + 1, s.len() - i), d.len() - x)
+            for k in 0..n { d[x + k] = s[i + k] }
+            i += c + 1
+            x += n
+        } else {
+            let n = least(257 - c, d.len() - x)
+            for k in 0..n { d[x + k] = s[i] }
+            i += 1
+            x += n
+        }
+    }
+    if x == d.len() { 1 } else { 0 }
+}
+/// Photoshop blends the finished picture onto white and stores the transparency beside it.
+@c_fn("kv_unwhite8")
+fn unwhite8(mut p: [u8]) {
+    for i in 0..p.len() / 4 {
+        let a = p[i * 4 + 3].to_i32()
+        if a == 0 || a == 255 { continue }
+        for c in 0..3u64 { p[i * 4 + c] = clamp8((p[i * 4 + c].to_i32() - 255 + a) * 255 / a) }
+    }
+}
+@c_fn("kv_unwhite16")
+fn unwhite16(mut p: [u16]) {
+    for i in 0..p.len() / 4 {
+        let a = p[i * 4 + 3].to_i64()
+        if a == 0 || a == 65535 { continue }
+        for c in 0..3u64 { p[i * 4 + c] = ((p[i * 4 + c].to_i64() - 65535 + a) * 65535 / a).to_u16() }
+    }
+}
+
+/// Rows of differences, as TIFF and Photoshop pack them before Deflate.
+fn undo_differences(mut v: [u8], row: u64, bits: u32) {
+    if row == 0 { return }
+    let line: Vec<u8> = []
+    for y in 0..v.len() / row {
+        let o = y * row
+        if bits == 16 {
+            for x in 1..row / 2 {
+                let s = (be16(v, o + x * 2) + be16(v, o + x * 2 - 2)) & 0xFFFF
+                v[o + x * 2] = (s >> 8).to_u8()
+                v[o + x * 2 + 1] = (s & 255).to_u8()
+            }
+            continue
+        }
+        for x in 1..row { v[o + x] = v[o + x].wrapping_add(v[o + x - 1]) }
+        if bits != 32 { continue }
+        // Floats are split into four runs, one for each byte.
+        line.clear()
+        line.push_bytes(v[o..o + row])
+        let n = row / 4
+        for x in 0..n { for k in 0..4u64 { v[o + x * 4 + k] = line[k * n + x] } }
+    }
+}
+
+struct PsdFacts { icc: Vec<u8>, exif: Vec<u8>, thumb: Vec<u8>, blank: bool, clear: u32 }
+fn psd_resources(d: [u8], from: u64, to: u64) -> PsdFacts {
+    let f = PsdFacts { icc: [], exif: [], thumb: [], blank: false, clear: 0xFFFF_FFFF }
+    let i = from
+    while i + 12 <= to && d.len() > i + 12 {
+        let id = be16(d, i + 4)
+        let at = i + 6 + (u8at(d, i + 6).to_u64() + 2) / 2 * 2
+        let n = be32(d, at).to_u64()
+        let body = clip(d, at + 4, n)
+        match id {
+            1039 => { f.icc = copy_of(body) }
+            1058 => { f.exif = copy_of(body) }
+            1036 => { f.thumb = copy_of(clip(body, 28, n)) }
+            1057 => { f.blank = body.len() > 4 && body[4] == 0 }
+            1047 => { f.clear = be16(body, 0) }
+            _ => {}
+        }
+        i = at + 4 + (n + 1) / 2 * 2
+    }
+    f
+}
+
+pub fn psd(d: [u8], want: Want, mut p: Picture) needs { kova.sys.Raw, Px, Pack, Tone, Turbo, Deflate, std.tasks.Tasks } fails { DecodeError } {
+    p.decoder = "Kova PSD"
+    let large = be16(d, 4) == 2
+    p.format = if large { "PSB" } else { "PSD" }
+    let n = be16(d, 12).to_u64()
+    let (w, h) = sized(be32(d, 18).to_u64(), be32(d, 14).to_u64(), want)?
+    let bits = be16(d, 22)
+    let mode = be16(d, 24)
+    if n == 0 || n > 56 || !(bits == 1 || bits == 8 || bits == 16 || bits == 32) { fail bad("Der PSD-Kopf ist ungültig") }
+    let names: [str; 10] = ["Bitmap", "Graustufen", "Indizierte Farben", "RGB", "CMYK", "", "", "Mehrkanal", "Duplex", "Lab"]
+    p.depth = bits
+    p.variant = "${if mode < 10 { names[mode.to_u64()].clone() } else { "Modus $mode" }}, $bits Bit"
+    let table = clip(d, 30, be32(d, 26).to_u64())
+    let i = 30 + be32(d, 26).to_u64()
+    let end = i + 4 + be32(d, i).to_u64()
+    let f = psd_resources(d, i + 4, end)
+    let size: u64 = if large { 8 } else { 4 }
+    let layers = if large { be64(d, end) } else { be32(d, end).to_u64() }
+    let count = if layers > size { be16(d, end + size * 2) } else { 0 }
+    let own_alpha = count >= 0x8000
+    let number = if own_alpha { 0x10000 - count } else { count }
+    if number > 0 { p.fact("Ebenen", "$number") }
+    let at = end.saturating_add(size).saturating_add(layers)
+    if f.blank || at.saturating_add(2) >= d.len() {
+        if f.thumb.len() == 0 { fail variant("Die Datei enthält kein Gesamtbild und keine Vorschau") }
+        jpeg(f.thumb, want, mut p)?
+        p.decoder = "Kova PSD/libjpeg-turbo"
+        p.format = if large { "PSB" } else { "PSD" }
+        p.variant = "Vorschau"
+        p.src_w = w
+        p.src_h = h
+        p.note("Die Datei wurde ohne Gesamtbild gespeichert, gezeigt wird die eingebettete Vorschau")
+        return
+    }
+    p.icc = f.icc
+    p.exif = f.exif
+    let packing = be16(d, at)
+    let row = (w.to_u64() * bits.to_u64() + 7) / 8
+    let plane = row * h.to_u64()
+    let base: u64 = match mode { 3 | 9 => 3, 4 => 4, 7 => if n >= 3 { 3 } else { 1 }, _ => 1 }
+    if n < base { fail bad("Dem Bild fehlen Farbkanäle") }
+    let alpha = own_alpha && n > base && mode != 4 && mode != 7
+    let used = if alpha { base + 1 } else { base }
+    if plane.saturating_mul(used) > want.budget.saturating_mul(4) { fail DecodeError { kind: .Limit, what: "Das Bild ist zu groß" } }
+    let body = clip(d, at + 2, d.len())
+    let own: Vec<u8> = []
+    if packing == 1 {
+        own = kova.sys.zeros(plane * used)
+        psd_rows(body, mut own, h.to_u64(), n, row, large, want, mut p)
+    } else if packing == 2 || packing == 3 {
+        own = inflate(body, .Zlib, plane.saturating_mul(n), want.budget.saturating_mul(4))
+        if own.len() == 0 { fail bad("Die gepackten Bilddaten sind beschädigt") }
+        if packing == 3 { undo_differences(mut own, row, bits) }
+    } else if packing != 0 { fail variant("PSD mit Kompression $packing") } else { short_data(body.len(), plane * n, mut p) }
+    let v = if packing == 0 { body } else { own[..] }
+    if mode == 0 || mode == 2 {
+        let pal: Vec<u32> = [0xFFFF_FFFF, 0xFF00_0000]
+        if mode == 2 {
+            pal = []
+            for k in 0..256u64 { pal.push(0xFF00_0000 | (u8at(table, k) << 16) | (u8at(table, 256 + k) << 8) | u8at(table, 512 + k)) }
+            if f.clear < 256 {
+                pal[f.clear.to_u64()] = 0
+                p.may_alpha = true
+            }
+        }
+        let _ = p.alloc(w, h, .Bgra8, want)?
+        p.fill(v, pal, Rows { op: .Index, w, h, st: row, bits: if mode == 0 { 1 } else { 8 } }, want)
+        return
+    }
+    let ink = mode == 4
+    let _ = p.alloc(w, h, if ink { .Cmyk8 } else if bits == 32 { .LinearF32 } else if bits == 16 || mode == 9 { .Rgba16 } else { .Bgra8 }, want)?
+    p.may_alpha = alpha
+    let kind: Num = match bits { 8 => .U8, 16 => .U16, _ => .F32 }
+    let max: f32 = match bits { 8 => 255.0, 16 => 65535.0, _ => 1.0 }
+    for c in 0..4u64 {
+        let from = if ink { c } else if c == 3 { base } else if base == 1 { 0 } else { c }
+        // Eight bit Lab keeps its zero for a and b at 128, which is 32768 only when scaled by 256.
+        let white = if mode == 9 && c > 0 && c < 3 && bits == 8 { 65535.0f32 / 256.0 } else { max }
+        let slot = if ink && c < 3 { 2 - c } else { c }
+        if from < used { p.lay(slot, clip(v, from * plane, plane), kind, white, 0, want) }
+    }
+    let samples = p.stride * h.to_u64()
+    if !alpha && !ink {
+        let r = plain(w, h, 1, .U8, false, 1.0, if bits == 32 { 16 } else if p.raw is .Rgba16 { 8 } else { 4 })
+        r.a = [KEEP, KEEP, KEEP, ABSENT]
+        r.st = 0
+        p.fill([0], [], r, want)
+    }
+    if alpha {
+        match p.raw { .Bgra8 => Pack.unwhite8(p.buf, samples), .Rgba16 => Pack.unwhite16(p.buf, samples / 2), _ => {} }
+    }
+    if mode == 9 {
+        lab_to_srgb(p, want.threads)
+        p.icc = []
+    }
+    if bits == 32 {
+        p.space = "linear"
+        stretch(mut p, false)
+    }
+    if mode == 7 { p.note("Mehrkanalbild: Die ersten Kanäle werden als ${if base == 3 { "Farbe" } else { "Graustufen" }} gezeigt") }
+    if mode == 8 { p.note("Duplexfarben werden als Graustufen gezeigt") }
+}
+
+/// Unpacks the wanted channels. The row lengths of all channels come first.
+fn psd_rows(s: [u8], mut o: [u8], h: u64, n: u64, row: u64, large: bool, want: Want, mut p: Picture) needs { kova.sys.Raw, Pack, std.tasks.Tasks } {
+    let z: u64 = if large { 4 } else { 2 }
+    let rows = o.len() / row
+    let at = h * n * z
+    let starts: Vec<u64> = []
+    for i in 0..rows {
+        starts.push(at)
+        at += if large { be32(s, i * 4).to_u64() } else { be16(s, i * 2).to_u64() }
+    }
+    starts.push(at)
+    let (sa, sn, oa, ta) = (addr(s), s.len(), addr(o), kova.sys.Win.addr64(starts, 0, 0))
+    let good: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let (bands, step) = each_band(rows, row, want.threads)
+    std.tasks.for_n_unordered(bands, want.threads) { b =>
+        let a = least(b * step, rows)
+        let n = least(step, rows - a)
+        if n > 0 { let _ = good.fetch_add(Pack.rows(sa, sn, oa + a * row, n * row, ta + a * 8, n + 1).to_u64(), .Relaxed) }
+    }
+    kova.sys.hold(starts)
+    let whole = good.load(.Relaxed)
+    if whole < rows { p.note("Die Bilddaten sind unvollständig: $whole von $rows Zeilen sind vorhanden") }
+}

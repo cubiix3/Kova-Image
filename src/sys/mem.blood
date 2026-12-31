@@ -1,0 +1,102 @@
+namespace kova.sys
+
+/// Raw memory reads and writes at a byte offset. Addresses come from the operating system or from a codec library.
+@inline pub fn rd8(p: u64, off: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p + off).read() }
+@inline pub fn rd16(p: u64, off: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p + off).read() }
+@inline pub fn rd32(p: u64, off: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p + off).read() }
+@inline pub fn rdi32(p: u64, off: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(p + off).read() }
+@inline pub fn rd64(p: u64, off: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p + off).read() }
+@inline pub fn rdi64(p: u64, off: u64) -> i64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i64>(p + off).read() }
+@inline pub fn rdf32(p: u64, off: u64) -> f32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<f32>(p + off).read() }
+@inline pub fn rdf64(p: u64, off: u64) -> f64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<f64>(p + off).read() }
+@inline pub fn wr8(p: u64, off: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(p + off).write(v) }
+@inline pub fn wr16(p: u64, off: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p + off).write(v) }
+@inline pub fn wr32(p: u64, off: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p + off).write(v) }
+@inline pub fn wri32(p: u64, off: u64, v: i32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i32>(p + off).write(v) }
+@inline pub fn wr64(p: u64, off: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p + off).write(v) }
+@inline pub fn wrf32(p: u64, off: u64, v: f32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f32>(p + off).write(v) }
+@inline pub fn wrf64(p: u64, off: u64, v: f64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f64>(p + off).write(v) }
+
+/// Copies `n` bytes at `p` into an owned vector.
+pub fn bytes_at(p: u64, n: u64) -> Vec<u8> needs { Raw } {
+    let v = zeros(n)
+    if n > 0 && p != 0 { let _ = Win.read8(mut v, p, n) }
+    v
+}
+pub fn zeros(n: u64) -> Vec<u8> { std.bytes.Bytes.zeroed(n).into_vec() }
+pub fn units_at(p: u64, n: u64) -> Vec<u16> needs { Raw } {
+    let v = units(n)
+    if n > 0 && p != 0 { let _ = Win.read16(mut v, p, n * 2) }
+    v
+}
+pub fn units(n: u64) -> Vec<u16> {
+    let v = Vec.with_capacity<u16>(n)
+    for _ in 0..n { v.push(0) }
+    v
+}
+/// A NUL-terminated C string, cut at `max` bytes. Invalid UTF-8 is replaced.
+pub fn cstr_at(p: u64, max: u64) -> str needs { Raw } {
+    if p == 0 { return "" }
+    let n: u64 = 0
+    while n < max && rd8(p, n) != 0 { n += 1 }
+    let b = bytes_at(p, n)
+    std.text.from_utf8_lossy(b)
+}
+/// NUL-terminated UTF-16 for a Windows call.
+pub fn wide(s: str) -> Vec<u16> {
+    let v = std.utf16.utf8_to_utf16(s)
+    v.push(0)
+    v
+}
+/// NUL-terminated bytes for `GetProcAddress` and similar.
+pub fn ansi(s: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_bytes(std.bytes.of_str(s))
+    v.push(0)
+    v
+}
+/// The text before the first NUL.
+pub fn from_wide(s: [u16]) -> str {
+    let n: u64 = 0
+    while n < s.len() && s[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(s[0..n])
+}
+
+/// "6bacdf6f-1f11-..." in the memory order of a `GUID`.
+pub fn guid(s: str) -> Vec<u8> {
+    let hex: Vec<u8> = []
+    let hi: Option<u8> = .None
+    for c in std.bytes.of_str(s) {
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { continue }
+        match hi {
+            .None => { hi = .Some(d) }
+            .Some(x) => {
+                hex.push(x * 16 + d)
+                hi = .None
+            }
+        }
+    }
+    [hex[3], hex[2], hex[1], hex[0], hex[5], hex[4], hex[7], hex[6], hex[8], hex[9], hex[10], hex[11], hex[12], hex[13], hex[14], hex[15]]
+}
+
+/// Keeps a buffer alive up to this call when only its raw address was handed on.
+pub fn hold<T>(_v: T) {}
+pub fn now_us() -> u64 { std.perf.now_ns() / 1000 }
+
+test "guid uses the mixed byte order of windows" {
+    let g = guid("01020304-0506-0708-090a-0b0c0d0e0f10")
+    assert g == [4, 3, 2, 1, 6, 5, 8, 7, 9, 10, 11, 12, 13, 14, 15, 16]
+}
+
+/// NUL-terminated path that also works past 260 characters. Expects an absolute path.
+pub fn long_path(p: str) -> Vec<u16> {
+    if p.starts_with("\\\\?\\") || p.starts_with("\\\\.\\") { return wide(p) }
+    if p.starts_with("\\\\") { return wide("\\\\?\\UNC\\${p[2..]}") }
+    if p.len() > 2 && std.bytes.of_str(p)[1] == ':' { return wide("\\\\?\\$p") }
+    wide(p)
+}
+
+test "long paths get the right prefix" {
+    assert from_wide(long_path("C:\\a.png")) == "\\\\?\\C:\\a.png"
+    assert from_wide(long_path("\\\\srv\\x\\a.png")) == "\\\\?\\UNC\\srv\\x\\a.png"
+}

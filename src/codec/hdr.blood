@@ -1,0 +1,112 @@
+namespace kova.codec
+
+/// Conversions from the colour spaces that CICP numbers name. 16 bit RGBA in, linear floats or sRGB out.
+pub shareable extern service Cicp {
+    fn linear(s: u64, sn: u64, d: u64, dn: u64, transfer: u32, primaries: u32, gain: f32) = "kv_cicp_linear"
+    fn srgb(p: u64, n: u64, transfer: u32, primaries: u32) = "kv_cicp_srgb"
+}
+/// Nominal brightness of diffuse white, ITU-R BT.2408.
+pub const DIFFUSE: f32 = 203.0
+
+pub fn is_hdr(transfer: u32) -> bool { transfer == 16 || transfer == 18 }
+
+fn transfer_name(t: u32) -> str { match t { 16 => "PQ", 18 => "HLG", _ => "SDR" } }
+fn primaries_name(p: u32) -> str { match p { 9 => "BT.2020", 11 | 12 => "Display P3", _ => "BT.709" } }
+
+/// Light of one stored value. PQ in units of diffuse white, HLG relative to its peak.
+fn eotf(x: f32, t: u32) -> f32 {
+    match t {
+        4 => x.pow(2.2)
+        5 => x.pow(2.8)
+        8 => x
+        16 => {
+            let q = x.pow(1.0 / 78.84375)
+            let n = q - 0.8359375
+            (if n > 0.0 { n / (18.8515625 - 18.6875 * q) } else { 0.0 }).pow(1.0 / 0.1593017578125) * (10000.0 / DIFFUSE)
+        }
+        18 => if x <= 0.5 { x * x / 3.0 } else { (((x - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0 }
+        _ => if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+    }
+}
+fn to_709(primaries: u32) -> [f32; 9] {
+    match primaries {
+        9 => [1.660491, - 0.587641, - 0.072850, - 0.124550, 1.132900, - 0.008349, - 0.018151, - 0.100579, 1.118730]
+        11 | 12 => [1.224940, - 0.224940, 0.0, - 0.042057, 1.042057, 0.0, - 0.019638, - 0.078636, 1.098274]
+        _ => [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    }
+}
+fn curve(t: u32) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(65536)
+    for i in 0..65536u64 { v.push(eotf(i.to_f32() / 65535.0, t)) }
+    v
+}
+
+@c_fn("kv_cicp_linear") @overflow(wrap)
+fn cicp_linear(s: [u16], mut d: [f32], transfer: u32, primaries: u32, gain: f32) {
+    let lut = curve(transfer)
+    let m = to_709(primaries)
+    let n = least(s.len(), d.len()) / 4
+    for i in 0..n {
+        let k = i * 4
+        let (r, g, b) = (lut[s[k].to_u64()], lut[s[k + 1].to_u64()], lut[s[k + 2].to_u64()])
+        let f = gain
+        // HLG: display light depends on the brightness of the scene, for a 1000 nit screen.
+        if transfer == 18 {
+            let y = 0.2627 * r + 0.678 * g + 0.0593 * b
+            f = gain * (1000.0 / DIFFUSE) * (if y > 0.0 { y.pow(0.2) } else { 0.0 })
+        }
+        for c in 0..3u64 { d[k + c] = (m[c * 3] * r + m[c * 3 + 1] * g + m[c * 3 + 2] * b) * f }
+        d[k + 3] = s[k + 3].to_f32() / 65535.0
+    }
+}
+@c_fn("kv_cicp_srgb") @overflow(wrap)
+fn cicp_srgb(mut p: [u16], transfer: u32, primaries: u32) {
+    let lut = curve(transfer)
+    let back: Vec<u16> = []
+    for i in 0..16385u64 { back.push((kova.image.srgb(i.to_f32() / 16384.0) * 65535.0 + 0.5).to_u16()) }
+    let m = to_709(primaries)
+    for i in 0..p.len() / 4 {
+        let k = i * 4
+        let (r, g, b) = (lut[p[k].to_u64()], lut[p[k + 1].to_u64()], lut[p[k + 2].to_u64()])
+        for c in 0..3u64 {
+            let v = m[c * 3] * r + m[c * 3 + 1] * g + m[c * 3 + 2] * b
+            p[k + c] = if v < 0.01 { (kova.image.srgb(if v > 0.0 { v } else { 0.0 }) * 65535.0 + 0.5).to_u16() } else { back[least((v * 16384.0 + 0.5).to_u64(), 16384)] }
+        }
+    }
+}
+
+/// Gives a finished `Rgba16` picture without a profile the meaning of its CICP numbers.
+/// PQ and HLG become linear light, other wide colour becomes sRGB. `nits` is the stated peak or 0.
+pub fn apply_cicp(mut p: Picture, transfer: u32, primaries: u32, nits: f32, want: Want) needs { kova.sys.Raw, Cicp, std.tasks.Tasks } fails { DecodeError } {
+    let st = p.stride
+    let h = p.h.to_u64()
+    let src = p.buf
+    let (n, step) = each_band(h, st, want.threads)
+    if !is_hdr(transfer) {
+        if !(p.raw is .Rgba16) || (!(primaries == 9 || primaries == 11 || primaries == 12) && !(transfer == 4 || transfer == 5 || transfer == 8)) { return }
+        std.tasks.for_n_unordered(n, want.threads) { i =>
+            let a = least(i * step, h)
+            let b = least(a + step, h)
+            if a < b { Cicp.srgb(src + a * st, (b - a) * st / 2, transfer, primaries) }
+        }
+        p.space = primaries_name(primaries)
+        return
+    }
+    p.buf = 0
+    let out = p.alloc(p.w, p.h, .LinearF32, want) catch { e => {
+        p.buf = src
+        fail e
+    } }
+    std.tasks.for_n_unordered(n, want.threads) { i =>
+        let a = least(i * step, h)
+        let b = least(a + step, h)
+        if a < b { Cicp.linear(src + a * st, (b - a) * st / 2, out + a * st * 2, (b - a) * st / 2, transfer, primaries, 1.0) }
+    }
+    let _ = kova.sys.Win.vfree(src, 0, 0x8000)
+    // The screen has no room above diffuse white. Half of the range (in stops) goes to exposure,
+    // the roll-off in `finish` takes the rest.
+    let top = (if nits > DIFFUSE && nits < 10000.0 { nits } else { 1000.0 }) / DIFFUSE
+    p.peak = top.sqrt()
+    p.space = "${primaries_name(primaries)} ${transfer_name(transfer)}"
+    p.fact("Dynamikumfang", "HDR, ${transfer_name(transfer)}${if nits > 0.0 && nits < 10000.0 { ", bis ${nits.to_u32()} cd/m²" } else { "" }}")
+}

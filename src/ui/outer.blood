@@ -1,0 +1,122 @@
+namespace kova.ui
+
+/// Runs everything that was queued while the app state was borrowed.
+fn outer_work(raw: u64) needs { Ui } {
+    while true {
+        let q = std.hot.try_with_box_mut<App, Vec<Outer>>(raw) { mut a => {
+            let v = move a.outer
+            a.outer = []
+            v
+        } }
+        if q is .Some(list) {
+            if list.len() == 0 { return }
+            for o in list { perform(raw, o) }
+        } else { return }
+    }
+}
+
+fn perform(raw: u64, o: Outer) needs { Ui } {
+    let hwnd = std.hot.try_with_box_mut<App, u64>(raw) { mut a => a.hwnd } ?? 0
+    if hwnd == 0 { return }
+    match o {
+        .Minimize => { let _ = kova.sys.Win.show(hwnd, 6) }
+        .Maximize => { let _ = kova.sys.Win.show(hwnd, if kova.sys.Win.is_zoomed(hwnd) != 0 { 9 } else { 3 }) }
+        .Title => {
+            let name = std.hot.try_with_box_mut<App, str>(raw) { mut a => name_of(a.want.path) } ?? ""
+            let _ = kova.sys.Win.set_text(hwnd, kova.sys.wide(if name.len() > 0 { "$name - Kova Image" } else { "Kova Image" }))
+        }
+        .Release => { let _ = kova.sys.Win.release_capture() }
+        .Close => close(raw, hwnd)
+        .Refresh => { let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a => { a.switch_renderer() ; true } } }
+        .OpenPath(p) => { let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a => { a.open(p) ; true } } }
+        .Popup(-4, how) => {
+            // The frame Windows drew at creation goes away with the first full size calculation.
+            let _ = kova.sys.Win.set_pos(hwnd, 0, 0, 0, 0, 0, 0x0037)
+            // First picture before the window appears, so it never flashes empty.
+            let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a => { a.dirty = true ; a.frame() ; true } }
+            // Whoever starts the program may ask for a window that does not take the focus.
+            let si = kova.sys.StartupInfo { cb: 104, reserved: 0, desktop: 0, title: 0, x: 0, y: 0, xs: 0, ys: 0, xc: 0, yc: 0, fill: 0, flags: 0, show: 0, cb2: 0, reserved2: 0, h_in: 0, h_out: 0, h_err: 0 }
+            kova.sys.Win.startup_info(mut si)
+            if si.flags & 1 != 0 && si.show == 4 {
+                let _ = kova.sys.Win.show(hwnd, 4)
+                return
+            }
+            let _ = kova.sys.Win.show(hwnd, if how == 3 { 3 } else { 5 })
+            let _ = kova.sys.Win.set_foreground(hwnd)
+        }
+        .Popup(-3, _) => {
+            let r = std.hot.try_with_box_mut<App, kova.sys.Rect>(raw) { mut a => a.before.normal }
+            if r is .Some(b) { let _ = kova.sys.Win.set_pos(hwnd, 0, b.l, b.t, b.r - b.l, b.b - b.t, 0x14) }
+        }
+        .Run(.Fullscreen) => fullscreen(raw, hwnd)
+        .Run(.OnTop) => {
+            let on = std.hot.try_with_box_mut<App, bool>(raw) { mut a => {
+                a.on_top = !a.on_top
+                a.on_top
+            } } ?? false
+            let _ = kova.sys.Win.set_pos(hwnd, if on { -1 } else { -2 }, 0, 0, 0, 0, 0x13)
+        }
+        _ => files(raw, hwnd, o)
+    }
+}
+fn App.switch_renderer(mut a: App) needs { Ui } {
+    if a.set.word("renderer") == "software" { a.fall_back() } else if a.g.software {
+        let t = kova.sys.Win.create_thread(0, 0, Sym.device_thread().raw(), a.hwnd, 0, 0)
+        let _ = kova.sys.Win.close(t)
+    }
+}
+fn close(raw: u64, hwnd: u64) needs { Ui } {
+    let p = kova.sys.WindowPlacement { len: 44, flags: 0, show: 0, min: kova.sys.Point { x: 0, y: 0 }, max: kova.sys.Point { x: 0, y: 0 }, normal: kova.sys.Rect { l: 0, t: 0, r: 0, b: 0 } }
+    let r = kova.sys.Rect { l: 0, t: 0, r: 0, b: 0 }
+    let _ = kova.sys.Win.placement(hwnd, mut p)
+    let _ = kova.sys.Win.window_rect(hwnd, mut r)
+    let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a =>
+        let max = if a.fullscreen { a.before.show == 3 } else { p.show == 3 }
+        let b = if a.fullscreen { a.before.normal } else if max || p.show == 2 { p.normal } else { r }
+        if a.set.on("remember_window") { a.set.keep("window", "${b.l},${b.t},${b.r - b.l},${b.b - b.t},${if max { 1u32 } else { 0u32 }}") }
+        a.save()
+        true
+    }
+    let _ = kova.sys.Win.show(hwnd, 0)
+    let _ = kova.sys.Win.destroy_window(hwnd)
+}
+fn fullscreen(raw: u64, hwnd: u64) needs { Ui } {
+    let on = std.hot.try_with_box_mut<App, bool>(raw) { mut a => !a.fullscreen } ?? false
+    if on {
+        let p = kova.sys.WindowPlacement { len: 44, flags: 0, show: 0, min: kova.sys.Point { x: 0, y: 0 }, max: kova.sys.Point { x: 0, y: 0 }, normal: kova.sys.Rect { l: 0, t: 0, r: 0, b: 0 } }
+        let _ = kova.sys.Win.placement(hwnd, mut p)
+        let i = kova.sys.MonitorInfo { size: 40, monitor: p.normal, work: p.normal, flags: 0 }
+        let _ = kova.sys.Win.monitor_info(kova.sys.Win.monitor_from_window(hwnd, 2), mut i)
+        let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a =>
+            a.fullscreen = true
+            a.overlay = false
+            a.before = p
+            let _ = kova.sys.Win.set_timer(hwnd, TIMER_HIDE, 1200, 0)
+            true
+        }
+        let _ = kova.sys.Win.set_long(hwnd, -16, 0x9000_0000)
+        let m = i.monitor
+        let _ = kova.sys.Win.set_pos(hwnd, 0, m.l, m.t, m.r - m.l, m.b - m.t, 0x0220)
+    } else {
+        let p = std.hot.try_with_box_mut<App, kova.sys.WindowPlacement>(raw) { mut a =>
+            a.fullscreen = false
+            a.cursor_off = false
+            if a.slideshow {
+                a.slideshow = false
+                let _ = kova.sys.Win.kill_timer(hwnd, TIMER_SLIDE)
+            }
+            a.before
+        }
+        if p is .Some(b) {
+            let _ = kova.sys.Win.set_long(hwnd, -16, 0x10CF_0000)
+            let _ = kova.sys.Win.set_placement(hwnd, b)
+            let _ = kova.sys.Win.set_pos(hwnd, 0, 0, 0, 0, 0, 0x0237)
+        }
+    }
+    let _ = std.hot.try_with_box_mut<App, bool>(raw) { mut a =>
+        a.film_at = -1.0
+        a.dirty = true
+        a.frame()
+        true
+    }
+}

@@ -1,0 +1,111 @@
+namespace kova.media
+
+pub shareable extern service Tone {
+    fn map(g: u64, gn: u64, b: u64, bn: u64, r: u64, rn: u64, d: u64, dn: u64, t: u64, tn: u64) = "kv_tone"
+}
+
+const CURVE: u64 = 4096
+/// Table layout: to linear, brightness ratio, to display, then the 3x3 matrix and the scale of the ratio index.
+const TABLE: u64 = 12_298
+
+/// 16 bit planes in the colours of the file to 8 bit BGRA in BT.709.
+@c_fn("kv_tone") @overflow(wrap)
+fn tone(gs: [u16], bs: [u16], rs: [u16], mut d: [u32], t: [f32]) {
+    if t.len() != TABLE || gs.len() != d.len() || bs.len() != d.len() || rs.len() != d.len() { return }
+    let lin = t[0..CURVE]
+    let ratio = t[CURVE..CURVE * 2]
+    let show = t[CURVE * 2..CURVE * 3]
+    let m = t[CURVE * 3..TABLE]
+    for i in 0..d.len() {
+        let r = lin[rs[i].to_u64() >> 4]
+        let g = lin[gs[i].to_u64() >> 4]
+        let b = lin[bs[i].to_u64() >> 4]
+        let x = pos(r * m[0] + g * m[1] + b * m[2])
+        let y = pos(r * m[3] + g * m[4] + b * m[5])
+        let z = pos(r * m[6] + g * m[7] + b * m[8])
+        let xy = if x > y { x } else { y }
+        let top = if xy > z { xy } else { z }
+        let q = ratio[index(top * m[9])]
+        d[i] = 0xFF00_0000 | (show[index(x * q)].to_u32() << 16) | (show[index(y * q)].to_u32() << 8) | show[index(z * q)].to_u32()
+    }
+}
+@inline
+fn pos(v: f32) -> f32 { if v > 0.0 { v } else { 0.0 } }
+/// Square root spacing, fine enough near black.
+@inline
+fn index(v: f32) -> u64 {
+    let i = (v.sqrt() * 4095.0 + 0.5).to_u64()
+    if i < CURVE { i } else { CURVE - 1 }
+}
+
+/// Diffuse white of HDR video in cd/m2 (ITU-R BT.2408).
+const WHITE: f64 = 203.0
+
+/// `trc`: 16 PQ, 18 HLG, anything else a plain 2.4 display. `peak` in cd/m2.
+fn tone_table(primaries: i32, trc: i32, peak: f64) -> Vec<f32> {
+    let t = Vec.with_capacity<f32>(TABLE)
+    for i in 0..CURVE {
+        let x = i.to_f64() / 4095.0
+        let v = match trc { 16 => pq(x), 18 => hlg(x), _ => x.pow(2.4) }
+        t.push(v.to_f32())
+    }
+    let hdr = trc == 16 || trc == 18
+    let top = if !hdr { 1.0 } else if trc == 18 { 1000.0 / WHITE } else { peak / WHITE }
+    // HLG values are scene light from 0 to 1.
+    let range = if trc == 18 { 1.0 } else { top }
+    for i in 0..CURVE {
+        let r = i.to_f64() / 4095.0
+        let m = r * r * range
+        // HLG's system gamma of 1.2 uses the brightest channel in place of luminance, exact for greys.
+        let light = if trc == 18 { m.pow(1.2) * top } else { m }
+        t.push(if m > 0.0 && hdr { (roll(light, top) / m).to_f32() } else { 1.0 })
+    }
+    for i in 0..CURVE {
+        let r = i.to_f64() / 4095.0
+        let v = r * r
+        let e = if hdr { kova.image.srgb(v.to_f32()).to_f64() } else { v.pow(1.0 / 2.4) }
+        t.push((e * 255.0 + 0.5).to_f32())
+    }
+    let mat: Vec<f64> = match primaries {
+        9 => [1.660491, - 0.587641, - 0.072850, - 0.124550, 1.132900, - 0.008349, - 0.018151, - 0.100579, 1.118730]
+        12 => [1.224940, - 0.224940, 0.0, - 0.042057, 1.042057, 0.0, - 0.019638, - 0.078636, 1.098274]
+        _ => [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    }
+    for v in mat { t.push(v.to_f32()) }
+    t.push((1.0 / range).to_f32())
+    t
+}
+fn pq(e: f64) -> f64 {
+    let p = e.pow(1.0 / 78.84375)
+    let a = p - 0.8359375
+    let n = if a > 0.0 { a } else { 0.0 }
+    (n / (18.8515625 - 18.6875 * p)).pow(1.0 / 0.1593017578125) * 10000.0 / WHITE
+}
+fn hlg(e: f64) -> f64 {
+    if e <= 0.5 { e * e / 3.0 } else { (((e - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0 }
+}
+/// Straight up to half of white, then a soft shoulder that reaches 1 exactly at `peak`.
+fn roll(x: f64, peak: f64) -> f64 {
+    let knee = 0.5
+    if x <= knee || peak <= 1.0 { return x }
+    let o = (x - knee) / (1.0 - knee)
+    let p = (peak - knee) / (1.0 - knee)
+    knee + (1.0 - knee) * o * (1.0 + o / (p * p)) / (1.0 + o)
+}
+
+test "the shoulder keeps darks, rises steadily and ends at white" {
+    assert roll(0.3, 5.0) == 0.3
+    let last = 0.0
+    for i in 1..100u64 {
+        let v = roll(i.to_f64() * 0.05, 4.95)
+        assert v > last
+        last = v
+    }
+    assert (roll(4.95, 4.95) - 1.0).abs() < 0.000001
+}
+test "pq and hlg hit their reference levels" {
+    assert (pq(1.0) * WHITE - 10000.0).abs() < 1.0
+    assert (pq(0.5806889) * WHITE - 203.0).abs() < 1.0
+    assert (hlg(1.0) - 1.0).abs() < 0.0001
+    assert (hlg(0.5) - 1.0 / 12.0).abs() < 0.0001
+}
